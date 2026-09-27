@@ -809,15 +809,18 @@ std::error_code status(int FD, file_status &Result) {
 }
 
 unsigned getUmask() {
-#if defined(__wasi__)
-  return 0022;
-#else
+  // firebox#ZXH: no __wasi__ special case. This returned a hard-coded 0022 when
+  // WASI libc had no umask(); wasix-libc has a real process umask since #HXN
+  // (libc-bottom-half/sources/posix.c), which open()/mkdir() apply, so the
+  // constant made every caller that applies the mask itself disagree with what
+  // the process set. Linking against a pre-#HXN libc now fails loudly on the
+  // missing symbol instead of silently using the wrong mask.
+  //
   // Chose arbitary new mask and reset the umask to the old mask.
   // umask(2) never fails so ignore the return of the second call.
   unsigned Mask = ::umask(0);
   (void)::umask(Mask);
   return Mask;
-#endif
 }
 
 std::error_code setPermissions(const Twine &Path, perms Permissions) {

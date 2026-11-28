@@ -420,3 +420,17 @@
 // RUN:   | FileCheck -check-prefix=FBX_PIE64 %s
 // FBX_PIE64: wasm-ld{{.*}}" "-m" "wasm64" "-pie" "--experimental-pic" {{.*}} "{{[^"]*}}/lib/wasm64-linux-muslfirebox/libc.musl-wasm64.so.1"
 // FBX_PIE64-NOT: libc.musl-wasm32
+
+// Firebox Linux takes the WebAssembly toolchain's EH and SjLj path, so
+// -fwasm-exceptions and -wasm-enable-sjlj get the features and backend flags
+// they need. (A triple routed to toolchains::Linux, such as plain
+// wasm32-unknown-linux-musl, gets neither, and its backend refuses
+// -exception-model=wasm.)
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox -fwasm-exceptions -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_EH %s
+// RUN: %clang -### --target=wasm64-unknown-linux-muslfirebox -fwasm-exceptions -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_EH %s
+// FBX_EH: "-cc1" {{.*}} "-target-feature" "+exception-handling" {{.*}} "-exception-model=wasm" "-mllvm" "-wasm-enable-eh"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox -mllvm -wasm-enable-sjlj -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_SJLJ %s
+// FBX_SJLJ: "-cc1" {{.*}} "-target-feature" "+exception-handling" {{.*}} "-exception-model=wasm"

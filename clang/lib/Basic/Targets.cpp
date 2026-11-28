@@ -717,6 +717,9 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
           Triple, Opts);
 
       case llvm::Triple::Linux:
+        if (Triple.isFireboxLinux())
+          return std::make_unique<
+              FireboxLinuxTargetInfo<WebAssembly32TargetInfo>>(Triple, Opts);
         return std::make_unique<WALITargetInfo<WebAssembly32TargetInfo>>(Triple,
                                                                          Opts);
       case llvm::Triple::UnknownOS:
@@ -744,6 +747,12 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
     case llvm::Triple::Emscripten:
       return std::make_unique<EmscriptenTargetInfo<WebAssembly64TargetInfo>>(
           Triple, Opts);
+    case llvm::Triple::Linux:
+      // wasm64 Linux exists only as Firebox's LP64 ABI; WALI is wasm32-only.
+      if (Triple.isFireboxLinux())
+        return std::make_unique<
+            FireboxLinuxTargetInfo<WebAssembly64TargetInfo>>(Triple, Opts);
+      return nullptr;
       case llvm::Triple::UnknownOS:
       return std::make_unique<WebAssemblyOSTargetInfo<WebAssembly64TargetInfo>>(
           Triple, Opts);

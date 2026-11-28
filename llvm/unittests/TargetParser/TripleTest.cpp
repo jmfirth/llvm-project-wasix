@@ -662,6 +662,34 @@ TEST(TripleTest, ParsedIDs) {
   EXPECT_EQ(Triple::WASIp3, T.getOS());
   EXPECT_EQ(Triple::UnknownEnvironment, T.getEnvironment());
 
+  // firebox#B16: Linux on a wasm architecture, at both widths. Distinct from
+  // WALI (wasm32-only, 64-bit long), and still a musl environment.
+  T = Triple("wasm32-unknown-linux-muslfirebox");
+  EXPECT_EQ(Triple::wasm32, T.getArch());
+  EXPECT_EQ(Triple::UnknownVendor, T.getVendor());
+  EXPECT_EQ(Triple::Linux, T.getOS());
+  EXPECT_EQ(Triple::MuslFirebox, T.getEnvironment());
+  EXPECT_TRUE(T.isFireboxLinux());
+  EXPECT_TRUE(T.isMusl());
+  EXPECT_FALSE(T.isWALI());
+  EXPECT_EQ("wasm32-unknown-linux-muslfirebox", T.normalize());
+
+  T = Triple("wasm64-unknown-linux-muslfirebox");
+  EXPECT_EQ(Triple::wasm64, T.getArch());
+  EXPECT_EQ(Triple::Linux, T.getOS());
+  EXPECT_EQ(Triple::MuslFirebox, T.getEnvironment());
+  EXPECT_TRUE(T.isFireboxLinux());
+  EXPECT_FALSE(T.isWALI());
+
+  T = Triple("wasm32-unknown-linux-muslwali");
+  EXPECT_EQ(Triple::MuslWALI, T.getEnvironment());
+  EXPECT_TRUE(T.isWALI());
+  EXPECT_FALSE(T.isFireboxLinux());
+
+  T = Triple("x86_64-unknown-linux-muslfirebox");
+  EXPECT_EQ(Triple::MuslFirebox, T.getEnvironment());
+  EXPECT_FALSE(T.isFireboxLinux());
+
   T = Triple("avr-unknown-unknown");
   EXPECT_EQ(Triple::avr, T.getArch());
   EXPECT_EQ(Triple::UnknownVendor, T.getVendor());

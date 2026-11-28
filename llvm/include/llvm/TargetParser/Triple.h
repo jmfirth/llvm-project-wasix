@@ -283,6 +283,10 @@ public:
     MuslSF,
     MuslX32,
     MuslWALI,
+    // Firebox's Linux-on-WebAssembly ABI (firebox#B16): musl's Linux ABI at
+    // the wasm basic C ABI's type widths (ILP32 on wasm32, LP64 on wasm64).
+    // Distinct from MuslWALI, whose wasm32 ABI has a 64-bit `long`.
+    MuslFirebox,
     LLVM,
 
     MSVC,
@@ -825,6 +829,13 @@ public:
            getEnvironment() == Triple::MuslWALI;
   }
 
+  /// Tests whether the target is Firebox's Linux-on-WebAssembly target
+  /// (wasm32/wasm64-unknown-linux-muslfirebox).
+  bool isFireboxLinux() const {
+    return isWasm() && isOSLinux() &&
+           getEnvironment() == Triple::MuslFirebox;
+  }
+
   /// Tests whether the target is the PS4 platform.
   bool isPS4() const {
     return getArch() == Triple::x86_64 &&
@@ -868,6 +879,7 @@ public:
            getEnvironment() == Triple::MuslSF ||
            getEnvironment() == Triple::MuslX32 ||
            getEnvironment() == Triple::MuslWALI ||
+           getEnvironment() == Triple::MuslFirebox ||
            getEnvironment() == Triple::OpenHOS || isOSLiteOS();
   }
 

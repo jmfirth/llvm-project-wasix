@@ -161,16 +161,20 @@ private:
   bool hasInt128Type() const final { return true; }
 
   IntType getIntTypeByWidth(unsigned BitWidth, bool IsSigned) const final {
-    // WebAssembly prefers long long for explicitly 64-bit integers.
-    return BitWidth == 64 ? (IsSigned ? SignedLongLong : UnsignedLongLong)
-                          : TargetInfo::getIntTypeByWidth(BitWidth, IsSigned);
+    // WebAssembly prefers long long for explicitly 64-bit integers. A target
+    // whose libc makes int64_t `long` (Firebox Linux on wasm64) sets
+    // Int64Type, and every 64-bit type follows it.
+    if (BitWidth == 64)
+      return IsSigned ? Int64Type : getCorrespondingUnsignedType(Int64Type);
+    return TargetInfo::getIntTypeByWidth(BitWidth, IsSigned);
   }
 
   IntType getLeastIntTypeByWidth(unsigned BitWidth, bool IsSigned) const final {
-    // WebAssembly uses long long for int_least64_t and int_fast64_t.
-    return BitWidth == 64
-               ? (IsSigned ? SignedLongLong : UnsignedLongLong)
-               : TargetInfo::getLeastIntTypeByWidth(BitWidth, IsSigned);
+    // WebAssembly uses long long for int_least64_t and int_fast64_t, or
+    // Int64Type where a target sets it (see getIntTypeByWidth).
+    if (BitWidth == 64)
+      return IsSigned ? Int64Type : getCorrespondingUnsignedType(Int64Type);
+    return TargetInfo::getLeastIntTypeByWidth(BitWidth, IsSigned);
   }
 
   CallingConvCheckResult checkCallingConvention(CallingConv CC) const override {

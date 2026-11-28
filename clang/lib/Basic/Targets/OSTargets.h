@@ -995,11 +995,54 @@ class LLVM_LIBRARY_VISIBILITY WALITargetInfo
     // Linux defines; list based off of gcc output
     DefineStd(Builder, "unix", Opts);
     DefineStd(Builder, "linux", Opts);
-    Builder.defineMacro("__wali__");
+    // `__wali__` names the WALI ABI (a 64-bit `long` on wasm32), which only
+    // the muslwali environment selects. Another wasm32 Linux environment gets
+    // this class's 32-bit `long` and must not claim it (firebox#B16).
+    if (Triple.isWALI())
+      Builder.defineMacro("__wali__");
   }
 
 public:
   using WebAssemblyOSTargetInfo<Target>::WebAssemblyOSTargetInfo;
+};
+
+// Firebox Linux target: wasm32/wasm64-unknown-linux-muslfirebox (firebox#B16).
+//
+// Linux on a wasm architecture: musl's Linux ABI at the WebAssembly basic C
+// ABI's type widths, ILP32 on wasm32 and LP64 on wasm64. Like a new Linux
+// arch, it defines what Linux defines and none of the WASI or WALI platform
+// macros. The libc it targets is musl's, so the C types whose identity musl's
+// <bits/alltypes.h> fixes are set to match it here, as the riscv Linux
+// targets do for theirs.
+template <typename Target>
+class LLVM_LIBRARY_VISIBILITY FireboxLinuxTargetInfo
+    : public WebAssemblyOSTargetInfo<Target> {
+  void getOSDefines(const LangOptions &Opts, const llvm::Triple &Triple,
+                    MacroBuilder &Builder) const final {
+    WebAssemblyOSTargetInfo<Target>::getOSDefines(Opts, Triple, Builder);
+    // The same Linux set LinuxTargetInfo defines for a non-Android triple.
+    DefineStd(Builder, "unix", Opts);
+    DefineStd(Builder, "linux", Opts);
+    Builder.defineMacro("__gnu_linux__");
+  }
+
+public:
+  explicit FireboxLinuxTargetInfo(const llvm::Triple &Triple,
+                                  const TargetOptions &Opts)
+      : WebAssemblyOSTargetInfo<Target>(Triple, Opts) {
+    // musl: `typedef unsigned wint_t` and `typedef int sig_atomic_t`, as on
+    // every Linux arch (LinuxTargetInfo sets the same wint_t).
+    this->WIntType = TargetInfo::UnsignedInt;
+    this->SigAtomicType = TargetInfo::SignedInt;
+    // musl's LP64 arches (riscv64 included) define int64_t and intmax_t as
+    // `long` (_Int64 in arch/wasm64/bits/alltypes.h.in). The compiler's
+    // __INT64_TYPE__ and __INTMAX_TYPE__ must name the same type, or C++
+    // overloads and mangled names on int64_t disagree with the libc's.
+    if (Triple.isArch64Bit()) {
+      this->Int64Type = TargetInfo::SignedLong;
+      this->IntMaxType = TargetInfo::SignedLong;
+    }
+  }
 };
 
 // Emscripten target

@@ -76,7 +76,87 @@ static bool WantsPthread(const llvm::Triple &Triple, const ArgList &Args) {
   if (Triple.isOSWASI() && Triple.getEnvironmentName() == "threads")
     WantsPthread = true;
 
+  // Firebox Linux is always threaded, as Linux is: musl has no single-threaded
+  // build, and every module shares the one threaded libc provider's memory.
+  if (Triple.isFireboxLinux())
+    WantsPthread = true;
+
   return WantsPthread;
+}
+
+// Firebox Linux (firebox#B16): libc is a shared provider recorded under its
+// qualified soname, the ld-musl-<arch>.so.1 analogue. The linux multiarch
+// directory holds no libc.so and no libc.a, so a bare `-lc` that reaches
+// wasm-ld fails "unable to find library -lc" instead of silently binding the
+// legacy libc. The driver therefore names libc itself: it rewrites a user `-lc`
+// and appends the provider to every link that takes the default libraries.
+static const char *fireboxLinuxProvider(const llvm::Triple &Triple) {
+  return Triple.isArch64Bit() ? "libc.musl-wasm64.so.1"
+                              : "libc.musl-wasm32.so.1";
+}
+
+// The static-only directory, the only home of the linux libc.a. Only -static
+// links search it, ahead of the multiarch directory, so a static start file
+// there wins over the dynamic one of the same name.
+static std::string fireboxLinuxStaticLibDir(StringRef SysRoot,
+                                            StringRef MultiarchTriple) {
+  return (SysRoot + "/lib/" + MultiarchTriple + "/static").str();
+}
+
+static bool isFireboxLinuxStatic(const ArgList &Args) {
+  return Args.hasArg(options::OPT_static) &&
+         !Args.hasArg(options::OPT_shared);
+}
+
+// Does this linker argument (at index I) name libc as Spec does? Spec is a
+// path, or `-l:<name>` when the driver found no file to name. Every spelling
+// wasm-ld would resolve to the same file counts, so that libc is recorded in
+// NEEDED once (wasm-ld records a provider passed twice twice).
+static bool namesFireboxLinuxLibc(const ArgStringList &CmdArgs, size_t I,
+                                  StringRef LibcName) {
+  StringRef A = CmdArgs[I];
+  StringRef Prev = I ? StringRef(CmdArgs[I - 1]) : StringRef();
+  if (A == ("-l:" + LibcName).str() || A == ("--library=:" + LibcName).str())
+    return true;
+  if (A == (":" + LibcName).str() && (Prev == "-l" || Prev == "--library"))
+    return true;
+  return !A.starts_with("-") && llvm::sys::path::filename(A) == LibcName;
+}
+
+static bool hasFireboxLinuxLibc(const ArgStringList &CmdArgs,
+                                StringRef LibcName) {
+  for (size_t I = 0; I < CmdArgs.size(); ++I)
+    if (namesFireboxLinuxLibc(CmdArgs, I, LibcName))
+      return true;
+  return false;
+}
+
+// Rewrites every `-lc` that reached the linker line, from the command line or
+// through -Wl/-Xlinker, to LibcSpec. A `-lc` after libc is already named is
+// dropped rather than rewritten, so libc is named once.
+static void rewriteFireboxLinuxLibc(ArgStringList &CmdArgs, const char *LibcSpec,
+                                    StringRef LibcName) {
+  bool Named = false;
+  for (size_t I = 0; I < CmdArgs.size();) {
+    StringRef A = CmdArgs[I];
+    size_t Width = 0;
+    if (A == "-lc" || A == "--library=c")
+      Width = 1;
+    else if ((A == "-l" || A == "--library") && I + 1 < CmdArgs.size() &&
+             StringRef(CmdArgs[I + 1]) == "c")
+      Width = 2;
+    if (!Width) {
+      Named |= namesFireboxLinuxLibc(CmdArgs, I, LibcName);
+      ++I;
+      continue;
+    }
+    CmdArgs.erase(CmdArgs.begin() + I, CmdArgs.begin() + I + Width);
+    if (!Named) {
+      CmdArgs.insert(CmdArgs.begin() + I, LibcSpec);
+      Named = true;
+      ++I;
+    }
+  }
 }
 
 void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
@@ -98,6 +178,35 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   if (Args.hasArg(options::OPT_s))
     CmdArgs.push_back("--strip-all");
 
+  // Firebox Linux links the way a Linux driver does: PIE by default, -shared
+  // and -static on request, and libc named through its provider.
+  const bool IsFireboxLinux = ToolChain.getTriple().isFireboxLinux();
+  const bool IsShared = Args.hasArg(options::OPT_shared);
+  const bool IsRelocatable = Args.hasArg(options::OPT_r);
+  const bool IsStatic = IsFireboxLinux && isFireboxLinuxStatic(Args);
+  const bool IsPIE = IsFireboxLinux && !IsShared && !IsStatic &&
+                     !IsRelocatable &&
+                     Args.hasFlag(options::OPT_pie, options::OPT_no_pie,
+                                  ToolChain.isPIEDefault(Args));
+  if (IsFireboxLinux) {
+    if (IsPIE)
+      CmdArgs.push_back("-pie");
+    // Dynamic linking is the platform's model here, so the "not yet stable"
+    // warnings wasm-ld gives without this flag are noise on every link.
+    if (IsPIE || IsShared)
+      CmdArgs.push_back("--experimental-pic");
+    if (IsStatic)
+      CmdArgs.push_back("-static");
+    // Table slots 0-2 are SIG_DFL, SIG_IGN and SIG_HOLD (firebox#B16 F), so no
+    // function may sit there. The loader places a PIE's or a DSO's table at
+    // base 3; a non-PIE main fixes its own, and wasm-ld refuses the flag on
+    // -pie and -shared.
+    if (!IsPIE && !IsShared && !IsRelocatable)
+      CmdArgs.push_back("--table-base=3");
+    if (Args.hasArg(options::OPT_rdynamic) && !IsShared)
+      CmdArgs.push_back("--export-dynamic");
+  }
+
   // On `wasip2` the default linker is `wasm-component-ld` which wraps the
   // execution of `wasm-ld`. Find `wasm-ld` and pass it as an argument of where
   // to find it to avoid it needing to hunt and rediscover or search `PATH` for
@@ -113,7 +222,7 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   ToolChain.AddFilePathLibArgs(Args, CmdArgs);
 
   bool IsCommand = true;
-  const char *Crt1;
+  const char *Crt1 = nullptr;
   const char *Entry = nullptr;
 
   // When -shared is specified, use the reactor exec model unless
@@ -133,7 +242,12 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     }
   }
 
-  if (IsCommand) {
+  if (IsFireboxLinux && !Args.hasArg(options::OPT_mexec_model_EQ)) {
+    // musl's start files: crt1.o for a non-PIE main (dynamic or -static,
+    // where the static-only directory is searched first), Scrt1.o for a PIE,
+    // and none for a shared object, whose constructors the loader runs.
+    Crt1 = IsShared ? nullptr : IsPIE ? "Scrt1.o" : "crt1.o";
+  } else if (IsCommand) {
     // If crt1-command.o exists, it supports new-style commands, so use it.
     // Otherwise, use the old crt1.o. This is a temporary transition measure.
     // Once WASI libc no longer needs to support LLVM versions which lack
@@ -148,7 +262,7 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     Entry = "_initialize";
   }
 
-  if (!Args.hasArg(options::OPT_nostdlib, options::OPT_nostartfiles))
+  if (Crt1 && !Args.hasArg(options::OPT_nostdlib, options::OPT_nostartfiles))
     CmdArgs.push_back(Args.MakeArgString(ToolChain.GetFilePath(Crt1)));
   if (Entry) {
     CmdArgs.push_back(Args.MakeArgString("--entry"));
@@ -160,6 +274,31 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
 
   AddLinkerInputs(ToolChain, Inputs, Args, CmdArgs, JA);
 
+  // What names libc on a Firebox Linux line: the static-only libc.a under
+  // -static, else the provider. The provider is named by its path when the
+  // driver finds it, so the soname it records is the file's own; otherwise
+  // `-l:<soname>` lets wasm-ld search the -L directories for the same name.
+  const char *LibcSpec = nullptr;
+  StringRef LibcName;
+  if (IsFireboxLinux) {
+    if (IsStatic) {
+      LibcName = "libc.a";
+      const Driver &D = ToolChain.getDriver();
+      LibcSpec = Args.MakeArgString(
+          fireboxLinuxStaticLibDir(
+              D.SysRoot,
+              ToolChain.getMultiarchTriple(D, ToolChain.getTriple(),
+                                           D.SysRoot)) +
+          "/libc.a");
+    } else {
+      LibcName = fireboxLinuxProvider(ToolChain.getTriple());
+      std::string Path = ToolChain.GetFilePath(LibcName.data());
+      LibcSpec = Path == LibcName ? Args.MakeArgString(Twine("-l:") + LibcName)
+                                  : Args.MakeArgString(Path);
+    }
+    rewriteFireboxLinuxLibc(CmdArgs, LibcSpec, LibcName);
+  }
+
   if (WantsPthread(ToolChain.getTriple(), Args))
     CmdArgs.push_back("--shared-memory");
 
@@ -167,10 +306,16 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     if (ToolChain.ShouldLinkCXXStdlib(Args))
       ToolChain.AddCXXStdlibLibArgs(Args, CmdArgs);
 
-    if (WantsPthread(ToolChain.getTriple(), Args))
+    // Firebox Linux threads are in libc, so like a Linux driver it passes
+    // -lpthread only for an explicit -pthread, not for its threaded default.
+    if (IsFireboxLinux ? Args.hasArg(options::OPT_pthread)
+                       : WantsPthread(ToolChain.getTriple(), Args))
       CmdArgs.push_back("-lpthread");
 
-    CmdArgs.push_back("-lc");
+    if (!IsFireboxLinux)
+      CmdArgs.push_back("-lc");
+    else if (!hasFireboxLinuxLibc(CmdArgs, LibcName))
+      CmdArgs.push_back(LibcSpec);
     AddRunTimeLibs(ToolChain, ToolChain.getDriver(), CmdArgs, Args);
   }
 
@@ -263,6 +408,9 @@ WebAssembly::WebAssembly(const Driver &D, const llvm::Triple &Triple,
       auto Dir = AppendLTOLibDir(SysRoot + "/lib/" + MultiarchTriple);
       getFilePaths().push_back(Dir);
     }
+    if (Triple.isFireboxLinux() && isFireboxLinuxStatic(Args))
+      getFilePaths().push_back(
+          fireboxLinuxStaticLibDir(SysRoot, MultiarchTriple));
     getFilePaths().push_back(SysRoot + "/lib/" + MultiarchTriple);
   }
 
@@ -288,7 +436,8 @@ bool WebAssembly::UseObjCMixedDispatch() const { return true; }
 bool WebAssembly::isPICDefault() const { return false; }
 
 bool WebAssembly::isPIEDefault(const llvm::opt::ArgList &Args) const {
-  return false;
+  // Firebox Linux mains are PIEs by default, as on Linux distributions.
+  return getTriple().isFireboxLinux();
 }
 
 bool WebAssembly::isPICDefaultForced() const { return false; }

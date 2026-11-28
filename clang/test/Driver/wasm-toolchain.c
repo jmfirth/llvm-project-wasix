@@ -303,3 +303,120 @@
 // RUN:   | FileCheck -check-prefix=LINK_WALI_BASIC %s
 // LINK_WALI_BASIC: "-cc1" {{.*}} "-o" "[[temp:[^"]*]]"
 // LINK_WALI_BASIC: wasm-ld{{.*}}" "-L/foo/lib/wasm32-linux-muslwali" "crt1.o" "[[temp]]" "-lc" "{{.*[/\\]}}libclang_rt.builtins.a" "-o" "a.out"
+
+// `__wali__` belongs to the muslwali environment alone (firebox#B16): a plain
+// wasm32 Linux triple keeps __linux__ and its 32-bit long without claiming it.
+
+// RUN: %clang -E -dM --target=wasm32-linux-muslwali -x c /dev/null 2>&1 \
+// RUN:   | FileCheck -check-prefix=WALI_MACROS %s
+// WALI_MACROS: #define __wali__ 1
+// RUN: %clang -E -dM --target=wasm32-unknown-linux-musl -x c /dev/null 2>&1 \
+// RUN:   | FileCheck -check-prefix=LINUX_MUSL_MACROS %s
+// LINUX_MUSL_MACROS-NOT: #define __wali__
+// LINUX_MUSL_MACROS: #define __linux__ 1
+
+// Firebox Linux, `wasm{32,64}-unknown-linux-muslfirebox` (firebox#B16): Linux
+// on a wasm architecture. Linux's macros and none of WASI's or WALI's; the
+// wasm C ABI's widths (ILP32/LP64) with musl's type identities; threaded.
+
+// RUN: %clang -E -dM --target=wasm32-unknown-linux-muslfirebox -x c /dev/null 2>&1 \
+// RUN:   | FileCheck -check-prefixes=FBX_MACROS,FBX_MACROS32 %s
+// RUN: %clang -E -dM --target=wasm64-unknown-linux-muslfirebox -x c /dev/null 2>&1 \
+// RUN:   | FileCheck -check-prefixes=FBX_MACROS,FBX_MACROS64 %s
+// FBX_MACROS-NOT: #define __wasi__
+// FBX_MACROS-NOT: #define __wali__
+// FBX_MACROS32: #define __INT64_TYPE__ long long int
+// FBX_MACROS64: #define __INT64_TYPE__ long int
+// FBX_MACROS32: #define __INTMAX_TYPE__ long long int
+// FBX_MACROS64: #define __INTMAX_TYPE__ long int
+// FBX_MACROS32: #define __INTPTR_TYPE__ long int
+// FBX_MACROS64: #define __INT_LEAST64_TYPE__ long int
+// FBX_MACROS32: #define __LONG_WIDTH__ 32
+// FBX_MACROS64: #define __LONG_WIDTH__ 64
+// FBX_MACROS: #define __SIG_ATOMIC_WIDTH__ 32
+// FBX_MACROS32: #define __SIZE_TYPE__ long unsigned int
+// FBX_MACROS64: #define __SIZE_TYPE__ long unsigned int
+// FBX_MACROS: #define __WINT_TYPE__ unsigned int
+// FBX_MACROS: #define __gnu_linux__ 1
+// FBX_MACROS: #define __linux 1
+// FBX_MACROS: #define __linux__ 1
+// FBX_MACROS: #define __unix 1
+// FBX_MACROS: #define __unix__ 1
+// FBX_MACROS32: #define __wasm32__ 1
+// FBX_MACROS64: #define __wasm64__ 1
+// FBX_MACROS: #define __wasm__ 1
+// FBX_MACROS: #define __wasm_atomics__ 1
+
+// A sysroot holding the linux providers, as wasm-ld finds them by path.
+// RUN: rm -rf %t && mkdir -p %t/lib/wasm32-linux-muslfirebox/static %t/lib/wasm64-linux-muslfirebox
+// RUN: touch %t/lib/wasm32-linux-muslfirebox/libc.musl-wasm32.so.1 %t/lib/wasm64-linux-muslfirebox/libc.musl-wasm64.so.1
+
+// The default main is a threaded PIE that names the provider by path, once.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_PIE %s
+// FBX_PIE: "-cc1" {{.*}} "-pic-level" "2" "-pic-is-pie" {{.*}} "-target-feature" "+atomics" {{.*}} "-o" "[[temp:[^"]*]]"
+// FBX_PIE: wasm-ld{{.*}}" "-m" "wasm32" "-pie" "--experimental-pic" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox" "Scrt1.o" "[[temp]]" "--shared-memory" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/libc.musl-wasm32.so.1" "{{.*[/\\]}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
+// FBX_PIE-NOT: "-lc"
+// FBX_PIE-NOT: "-lpthread"
+// FBX_PIE-NOT: --table-base
+
+// A non-PIE main fixes its table base past SIG_DFL/SIG_IGN/SIG_HOLD.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -no-pie %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_NOPIE %s
+// FBX_NOPIE: wasm-ld{{.*}}" "-m" "wasm32" "--table-base=3" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "crt1.o" "{{[^"]*}}" "--shared-memory" "{{[^"]*}}/libc.musl-wasm32.so.1"
+// FBX_NOPIE-NOT: "-pie"
+
+// A shared object links no start file and names the provider once.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -shared %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_SHARED %s
+// FBX_SHARED: wasm-ld{{.*}}" "-m" "wasm32" "--experimental-pic" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "-shared" "{{[^"]*}}" "--shared-memory" "{{[^"]*}}/libc.musl-wasm32.so.1" "{{.*}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
+// FBX_SHARED-NOT: crt1
+// FBX_SHARED-NOT: --table-base
+// FBX_SHARED-NOT: --entry
+
+// A user -lc, however it reaches the linker, becomes the provider, and the
+// provider is named once whatever spelling already names it.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s -lc -Wl,-lc 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_LC %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s -l:libc.musl-wasm32.so.1 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_LC_COLON %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s %t/lib/wasm32-linux-muslfirebox/libc.musl-wasm32.so.1 -lc 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_LC %s
+// FBX_LC: wasm-ld{{.*}}libc.musl-wasm32.so.1"
+// FBX_LC-NOT: libc.musl-wasm32.so.1"
+// FBX_LC-NOT: "-lc"
+// FBX_LC_COLON: wasm-ld{{.*}}"-l:libc.musl-wasm32.so.1"
+// FBX_LC_COLON-NOT: libc.musl-wasm32.so.1"
+
+// -nostdlib names no libc, until the user asks for one.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -nostdlib %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_NOSTDLIB %s
+// FBX_NOSTDLIB: wasm-ld
+// FBX_NOSTDLIB-NOT: libc.musl
+// FBX_NOSTDLIB-NOT: "-lc"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -nostdlib %s -lc 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_LC %s
+
+// -static links the static-only libc.a, searched only by -static, and no
+// provider; a user -lc becomes the same archive, named once.
+// RUN: touch %t/lib/wasm32-linux-muslfirebox/static/crt1.o
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -static %s -lc 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_STATIC %s
+// FBX_STATIC: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/static" "-L[[SYSROOT]]/lib/wasm32-linux-muslfirebox" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/crt1.o" {{.*}} "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/libc.a"
+// FBX_STATIC-NOT: libc.musl
+// FBX_STATIC-NOT: "-lc"
+// FBX_STATIC-NOT: libc.a"
+// FBX_STATIC-NOT: "-pie"
+
+// With no provider in the sysroot, wasm-ld is asked to search for the same
+// qualified name, never for a bare libc.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=/foo %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_NOTFOUND %s
+// FBX_NOTFOUND: wasm-ld{{.*}}" "-l:libc.musl-wasm32.so.1"
+// FBX_NOTFOUND-NOT: "-lc"
+
+// wasm64 names its own provider.
+// RUN: %clang -### --target=wasm64-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_PIE64 %s
+// FBX_PIE64: wasm-ld{{.*}}" "-m" "wasm64" "-pie" "--experimental-pic" {{.*}} "{{[^"]*}}/lib/wasm64-linux-muslfirebox/libc.musl-wasm64.so.1"
+// FBX_PIE64-NOT: libc.musl-wasm32

@@ -30,6 +30,7 @@
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
+#include "llvm/Support/RandomNumberGenerator.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/TarWriter.h"
 #include "llvm/Support/TargetSelect.h"
@@ -129,6 +130,8 @@ static bool hasZOption(opt::InputArgList &args, StringRef key) {
 }
 } // anonymous namespace
 
+static void finishLinkRecord(bool exiting); // FIREBOX PATCH (firebox#B16 R4a)
+
 bool link(ArrayRef<const char *> args, llvm::raw_ostream &stdoutOS,
           llvm::raw_ostream &stderrOS, bool exitEarly, bool disableOutput) {
   // This driver-specific context will be freed later by unsafeLldMain().
@@ -144,7 +147,12 @@ bool link(ArrayRef<const char *> args, llvm::raw_ostream &stdoutOS,
   symtab = make<SymbolTable>();
 
   initLLVM();
+  // FIREBOX PATCH (firebox#B16 R4a): the link record is written when the link
+  // ends, whichever way it ends (see finishLinkRecord).
+  lld::exitCallback = []() { finishLinkRecord(/*exiting=*/true); };
   LinkerDriver(ctx).linkerMain(args);
+  lld::exitCallback = nullptr;
+  finishLinkRecord(/*exiting=*/false);
 
   return errorCount() == 0;
 }
@@ -303,120 +311,311 @@ std::vector<std::pair<MemoryBufferRef, uint64_t>> static getArchiveMembers(
   return v;
 }
 
-// FIREBOX PATCH (firebox#B16 R): the link-input recorder's linker half.
-// `--firebox-link-record=<file>` writes, after a successful link, the body of
-// a `firebox-link-record 2` record (the clang driver adds the header, keys it
-// by the module's final bytes and files it; scripts/libc-abi-manifest.py
-// `read_link_record` has the grammar and the planner that reads it). The
-// planner predicts whether a fresh link against a changed libc would differ
-// from this one. Per-member bytes cannot answer that (#B16 P1: an added member
-// earlier in the search order, two definers reordered, a provider that now
-// exports a name a member supplied), so the body also says, for every name
-// the link looked up, how it resolved, and lists every archive, shared
-// library and stub on the line, extracted from or not. Only the linker knows
-// these: a recorder outside it would re-implement symbol resolution.
+// FIREBOX PATCH (firebox#B16 R, R4a): the link-input recorder.
+//
+// With FIREBOX_LINK_RECORD_DIR (an absolute directory), FIREBOX_LINK_BUILD_ID
+// and FIREBOX_LINK_RECORD_PACKAGE set (a recipe build, #B16 R4b exports them;
+// every user's build sets none, and then nothing here runs), wasm-ld records
+// EVERY link it is asked to make, a failed one and a `-r` one included:
+// configure probes are links, and a probe that failed to find `foo` is exactly
+// what a libc change that adds `foo` flips (#B16 R review r3). The record is
+// written when the link ends, on success, on error, and on a fatal error
+// (ErrorHandler::exitCallback); a link that never reaches its end (a crash, a
+// kill) leaves its `<nonce>.link` marker and no record, and a reader takes
+// that as a link it cannot see. The planner (scripts/libc-abi-manifest.py
+// `read_link_record`) predicts from the records whether a fresh build against
+// a changed libc could differ; per-member bytes cannot answer that (#B16 P1:
+// an added member earlier in the search order, two definers reordered, a
+// provider that now exports a name a member supplied), so a record also says,
+// for every name the link looked up, how it resolved, and lists every file on
+// the line, used or not. Only the linker knows these: a recorder outside it
+// would re-implement symbol resolution.
+//
+// Layout under FIREBOX_LINK_RECORD_DIR (each file written whole under
+// .pending/ and renamed in, so a reader never sees a partial one):
+//   <build id>/<nonce>.link   created when the link starts, removed after its
+//                             record is in; one left alone is a link that
+//                             never ended
+//   <build id>/<nonce>.rec    the record; <nonce> is 32 random hex digits, so
+//                             the concurrent links of one build never collide
+//   defines/<input sha256>    the sorted non-local names that input defines,
+//                             one per line, then `end <count> <sha256 of every
+//                             byte before this line>`; it depends only on the
+//                             input's bytes, so the first link to load an input
+//                             writes it and every later one finds it
+// A record, `firebox-link-record 3`:
+//   firebox-link-record 3
+//   build <build id>
+//   link <nonce>
+//   package <the recipe's package>
+//   status ok|failed
+//   output <sha256 of the file wasm-ld wrote>|none   (none unless ok; a later
+//                             rewrite of it, the clang driver's wasm-opt or a
+//                             recipe's strip, is not seen)
+//   <body lines>
+//   end <number of body lines> <sha256 of every byte before this line>
+// Body lines, in this order:
 //   input <sha256> <file>     each object the link LOADED (what --trace
 //                             prints: loose objects, extracted and
 //                             --whole-archive members, bitcode, and members
-//                             LTO's output extracted), by its bytes
-//   defines <sha256> <symbol> each non-local name a loaded input defines; a
-//                             package object (a `-r` partial link's output
-//                             especially) may hold copies of libc members
-//   archive <sha256> <path>   each archive on the line, in line order
-//   whole-archive <sha256> <path>  one under --whole-archive (every member
-//                             loads, so any change to its members moves it)
-//   lazy <sha256> <path>      an object between --start-lib and --end-lib
-//                             (loaded only if a lookup extracts it)
-//   shared <sha256> <path>    each shared library on the line
-//   stub <sha256> <path>      each stub library on the line
+//                             LTO's output extracted), by its bytes; the n-th
+//                             is input n, from 0
+//   archive <sha256> <path>   each file on the line but a loose object, in
+//   whole-archive ...         line order, loaded from or not: an archive, one
+//   lazy <sha256> <path>      under --whole-archive (every member loads), an
+//   shared <sha256> <path>    object between --start-lib and --end-lib, a
+//   stub <sha256> <path>      shared library, a stub library; the n-th is
+//                             file n, from 0
+//   missing <spec>            a `-l<name>` the search did not find, or a path
+//                             that could not be read
 //   name <how> <symbol>       each name a loaded object (or LTO's output)
 //                             references undefined, or that -u, --export,
 //                             --entry, -wrap, a libcall, a stub library or the
 //                             linker's own undefined globals look up (every
-//                             path that can extract an archive member);
-//                             <how> is `=<sha256>` (a loaded input defines it),
-//                             `shared=<sha256>`, `lto`, `linker`, `lazy` or
-//                             `undefined`
+//                             path that can extract an archive member); <how>:
+//     obj=<i>                 loaded input i, no member of a listed file,
+//                             defines it
+//     member=<f>:<i>          input i, a member of file f (an archive, or a
+//                             --start-lib object), defines it
+//     import=<f>              shared library f exports it, and the module
+//                             imports it from there
+//     lto                     LTO's output defines it and no bitcode input did
+//                             before LTO (a libcall LTO created)
+//     linker                  the linker synthesizes it
+//     lazy                    a member of a listed archive defines it and the
+//                             link did not extract it (a libcall lookup, which
+//                             extracts only bitcode, or a link that stopped)
+//     weak                    unresolved, and every reference is weak
+//     undefined               unresolved: an error of a failed link, or an
+//                             import the link allows (-shared, --allow-undefined,
+//                             --unresolved-symbols=import-dynamic)
 namespace {
+struct LinkRecordFile {
+  std::string kind, sha, path;
+  const InputFile *file = nullptr; // a shared or stub library's InputFile
+};
 struct LinkRecordState {
   bool on = false;
-  std::string path;
-  std::vector<std::string> files; // "<kind> <sha> <path>" in line order
+  std::string dir, build, nonce, package, begun;
+  std::vector<LinkRecordFile> files;
+  std::vector<std::string> missing;
   std::set<std::string> roots;
   // review r2 (F2): BitcodeCompiler::add moves each BitcodeFile's
   // lto::InputFile away, so what the record needs of bitcode is taken first
   struct Bitcode {
-    std::string sha, name;
+    std::string sha;
     std::vector<std::string> undefined, defined;
   };
   std::map<const InputFile *, Bitcode> bitcode;
   // review r2 (F3): LTO's output objects, which no input names; every other
   // object in ctx.objectFiles was loaded, members LTO's output extracted too
   std::set<const InputFile *> ltoOutputs;
+  // the bitcode input that defined each name before LTO replaced it
+  std::map<std::string, const InputFile *> bitcodeDefiner;
+  // weak undefined functions handleWeakUndefines replaced with a trap stub
+  std::set<std::string> weakStubbed;
 };
 } // namespace
 static LinkRecordState linkRecord;
+
+static const char *const linkRecordDirEnv = "FIREBOX_LINK_RECORD_DIR";
+static const char *const linkRecordBuildEnv = "FIREBOX_LINK_BUILD_ID";
+static const char *const linkRecordPackageEnv = "FIREBOX_LINK_RECORD_PACKAGE";
 
 static std::string linkRecordDigest(StringRef bytes) {
   return toHex(SHA256::hash(arrayRefFromStringRef(bytes)), /*LowerCase=*/true);
 }
 
-static void writeLinkRecordBody() {
-  std::map<const InputFile *, std::string> digest;
-  auto digestOf = [&](const InputFile *f) -> const std::string & {
-    auto it = digest.find(f);
-    if (it != digest.end())
-      return it->second;
-    // InputFile's buffer is protected; each kind exposes its bytes
-    std::string sha;
-    if (auto *o = dyn_cast<ObjFile>(f))
-      sha = linkRecordDigest(o->getWasmObj()->getMemoryBufferRef().getBuffer());
-    else if (auto *so = dyn_cast<SharedFile>(f))
-      sha = linkRecordDigest(so->getWasmObj()->getMemoryBufferRef().getBuffer());
-    else if (linkRecord.bitcode.count(f))
-      sha = linkRecord.bitcode.at(f).sha;
-    else if (auto mb = MemoryBuffer::getFile(f->getName()))
-      sha = linkRecordDigest((*mb)->getBuffer());
-    else
-      sha = std::string(64, '?'); // unreadable: no record grammar matches
-    return digest.emplace(f, sha).first->second;
-  };
-  std::set<const InputFile *> loaded;
-  std::set<std::string> defines;
-  std::string out;
-  raw_string_ostream os(out);
-  // Objects the link loaded, in load order, but LTO's outputs
-  for (ObjFile *f : ctx.objectFiles) {
-    if (linkRecord.ltoOutputs.count(f))
-      continue;
-    loaded.insert(f);
-    const std::string &sha = digestOf(f);
+// One word, so each header line has one parse.
+static bool isLinkRecordWord(StringRef s) {
+  return !s.empty() &&
+         llvm::all_of(s, [](char c) { return isPrint(c) && c != ' '; });
+}
+
+// A build id names a directory beside `defines` and `.pending`.
+static bool isLinkRecordBuildId(StringRef s) {
+  return !s.empty() && s.front() != '.' && s != "defines" &&
+         llvm::all_of(s, [](char c) {
+           return isAlnum(c) || c == '.' || c == '_' || c == '-' || c == '+';
+         });
+}
+
+static void beginLinkRecord() {
+  linkRecord = LinkRecordState();
+  std::optional<std::string> dir = sys::Process::GetEnv(linkRecordDirEnv);
+  std::optional<std::string> build = sys::Process::GetEnv(linkRecordBuildEnv);
+  if (!dir || dir->empty() || !build || build->empty())
+    return;
+  std::string package =
+      sys::Process::GetEnv(linkRecordPackageEnv).value_or("");
+  if (!path::is_absolute(*dir)) {
+    error(Twine(linkRecordDirEnv) + "=" + *dir +
+          " must be an absolute directory (firebox#B16)");
+    return;
+  }
+  if (!isLinkRecordBuildId(*build)) {
+    error(Twine(linkRecordBuildEnv) + "=" + *build +
+          " is no build id: letters, digits and ._+- only, not starting with "
+          "'.', not 'defines' (firebox#B16)");
+    return;
+  }
+  if (!isLinkRecordWord(package)) {
+    error(Twine(linkRecordDirEnv) + " and " + linkRecordBuildEnv +
+          " are set, so " + linkRecordPackageEnv +
+          " must name the recipe's package (one word)");
+    return;
+  }
+  uint8_t raw[16];
+  if (std::error_code ec = getRandomBytes(raw, sizeof(raw))) {
+    error("firebox link record: no random nonce: " + ec.message());
+    return;
+  }
+  SmallString<256> buildDir(*dir), pending(*dir), defines(*dir);
+  path::append(buildDir, *build);
+  path::append(pending, ".pending");
+  path::append(defines, "defines");
+  for (const SmallString<256> &d : {buildDir, pending, defines})
+    if (std::error_code ec = fs::create_directories(d)) {
+      error("firebox link record: cannot create " + d + ": " + ec.message());
+      return;
+    }
+  linkRecord.dir = *dir;
+  linkRecord.build = *build;
+  linkRecord.package = package;
+  linkRecord.nonce = toHex(raw, /*LowerCase=*/true);
+  SmallString<256> begun(buildDir);
+  path::append(begun, linkRecord.nonce + ".link");
+  int fd;
+  if (std::error_code ec =
+          fs::openFileForWrite(begun, fd, fs::CD_CreateNew, fs::OF_None)) {
+    error("firebox link record: cannot create " + begun + ": " + ec.message());
+    return;
+  }
+  sys::Process::SafelyCloseFileDescriptor(fd);
+  linkRecord.begun = std::string(begun);
+  linkRecord.on = true;
+}
+
+// Write `bytes` to `to` by write-then-rename through <dir>/.pending/.
+static bool writeLinkRecordFile(StringRef to, StringRef bytes) {
+  SmallString<256> model(linkRecord.dir), tmp;
+  path::append(model, ".pending", "%%%%%%%%%%%%%%%%.tmp");
+  int fd;
+  if (std::error_code ec = fs::createUniqueFile(model, fd, tmp)) {
+    error("firebox link record: cannot create a file in " +
+          path::parent_path(model) + ": " + ec.message());
+    return false;
+  }
+  {
+    raw_fd_ostream os(fd, /*shouldClose=*/true);
+    os << bytes;
+    os.close();
+    if (os.has_error()) {
+      os.clear_error();
+      fs::remove(tmp);
+      error("firebox link record: cannot write " + tmp);
+      return false;
+    }
+  }
+  if (std::error_code ec = fs::rename(tmp, to)) {
+    fs::remove(tmp);
+    error("firebox link record: cannot file " + to + ": " + ec.message());
+    return false;
+  }
+  return true;
+}
+
+// `lines` then the `end` line that seals them.
+static std::string sealLinkRecord(std::string text, size_t lines) {
+  return text + "end " + std::to_string(lines) + " " +
+         linkRecordDigest(text) + "\n";
+}
+
+static const LinkRecordState::Bitcode *linkRecordBitcode(BitcodeFile *f) {
+  auto it = linkRecord.bitcode.find(f);
+  if (it != linkRecord.bitcode.end())
+    return &it->second;
+  if (!f->obj)
+    return nullptr;
+  LinkRecordState::Bitcode &b = linkRecord.bitcode[f];
+  b.sha = linkRecordDigest(f->obj->getFileBuffer().getBuffer());
+  for (const lto::InputFile::Symbol &sym : f->obj->symbols()) {
+    if (sym.isUndefined())
+      b.undefined.push_back(std::string(sym.getName()));
+    else if (sym.isGlobal())
+      b.defined.push_back(std::string(sym.getName()));
+  }
+  return &b;
+}
+
+// Called once when the link ends: by link() after linkerMain returns, or by
+// exitLld (`exiting`) when a fatal error ends the process first.
+static void finishLinkRecord(bool exiting) {
+  if (!linkRecord.on)
+    return;
+  linkRecord.on = false;
+  const LinkRecordState &r = linkRecord;
+  bool ok = !exiting && errorCount() == 0;
+  std::string output = "none";
+  if (ok && ctx.arg.outputFile != "-")
+    if (auto mb = MemoryBuffer::getFile(ctx.arg.outputFile, /*IsText=*/false,
+                                        /*RequiresNullTerminator=*/false))
+      output = linkRecordDigest((*mb)->getBuffer());
+
+  std::string body;
+  raw_string_ostream os(body);
+  size_t lines = 0;
+
+  // inputs, in load order; each one's defined names go to its sidecar
+  std::map<const InputFile *, size_t> inputIndex;
+  std::map<std::string, std::vector<std::string>> sidecars;
+  auto addInput = [&](const InputFile *f, const std::string &sha,
+                      std::vector<std::string> defined) {
+    inputIndex.emplace(f, inputIndex.size());
     os << "input " << sha << ' ' << toString(f) << '\n';
+    ++lines;
+    llvm::sort(defined);
+    defined.erase(std::unique(defined.begin(), defined.end()), defined.end());
+    sidecars.emplace(sha, std::move(defined));
+  };
+  for (ObjFile *f : ctx.objectFiles) {
+    if (r.ltoOutputs.count(f))
+      continue;
     const WasmObjectFile *obj = f->getWasmObj();
+    std::vector<std::string> defined;
     for (const SymbolRef &sym : obj->symbols()) {
       const WasmSymbol &ws = obj->getWasmSymbol(sym.getRawDataRefImpl());
       if (ws.isDefined() && !ws.isBindingLocal() &&
           ws.Info.Kind != llvm::wasm::WASM_SYMBOL_TYPE_SECTION)
-        defines.insert(sha + ' ' + std::string(ws.Info.Name));
+        defined.push_back(std::string(ws.Info.Name));
     }
+    addInput(f, linkRecordDigest(obj->getMemoryBufferRef().getBuffer()),
+             std::move(defined));
   }
-  for (BitcodeFile *f : ctx.bitcodeFiles) {
-    loaded.insert(f);
-    os << "input " << digestOf(f) << ' ' << toString(f) << '\n';
-    if (auto it = linkRecord.bitcode.find(f); it != linkRecord.bitcode.end())
-      for (const std::string &name : it->second.defined)
-        defines.insert(it->second.sha + ' ' + name);
-  }
-  for (const std::string &line : defines)
-    os << "defines " << line << '\n';
-  for (const std::string &line : linkRecord.files)
-    os << line << '\n';
-  for (SharedFile *f : ctx.sharedFiles)
-    os << "shared " << digestOf(f) << ' ' << f->getName() << '\n';
-  for (StubFile *f : ctx.stubFiles)
-    os << "stub " << digestOf(f) << ' ' << f->getName() << '\n';
+  for (BitcodeFile *f : ctx.bitcodeFiles)
+    if (const LinkRecordState::Bitcode *b = linkRecordBitcode(f))
+      addInput(f, b->sha, b->defined);
 
-  std::set<std::string> names = linkRecord.roots;
+  // every file on the line but loose objects, in line order
+  std::map<std::string, size_t> memberOf, lazyOf; // path -> file index
+  std::map<const InputFile *, size_t> fileIndex;
+  for (size_t i = 0; i < r.files.size(); ++i) {
+    const LinkRecordFile &f = r.files[i];
+    os << f.kind << ' ' << f.sha << ' ' << f.path << '\n';
+    ++lines;
+    if (f.kind == "archive" || f.kind == "whole-archive")
+      memberOf.emplace(f.path, i);
+    else if (f.kind == "lazy")
+      lazyOf.emplace(f.path, i);
+    if (f.file)
+      fileIndex.emplace(f.file, i);
+  }
+  for (const std::string &spec : r.missing) {
+    os << "missing " << spec << '\n';
+    ++lines;
+  }
+
+  std::set<std::string> names = r.roots;
   for (ObjFile *f : ctx.objectFiles) {
     const WasmObjectFile *obj = f->getWasmObj();
     for (const SymbolRef &sym : obj->symbols()) {
@@ -425,45 +624,142 @@ static void writeLinkRecordBody() {
         names.insert(std::string(ws.Info.Name));
     }
   }
-  for (auto &[f, b] : linkRecord.bitcode)
-    names.insert(b.undefined.begin(), b.undefined.end());
+  for (BitcodeFile *f : ctx.bitcodeFiles)
+    if (const LinkRecordState::Bitcode *b = linkRecordBitcode(f))
+      names.insert(b->undefined.begin(), b->undefined.end());
   for (StubFile *f : ctx.stubFiles)
     for (auto &[name, deps] : f->symbolDependencies)
       for (StringRef dep : deps)
         names.insert(std::string(dep));
-  for (const std::string &name : names) {
+  auto how = [&](const std::string &name) -> std::string {
+    if (r.weakStubbed.count(name))
+      return "weak";
     Symbol *sym = symtab->find(name);
-    std::string how = "undefined";
-    if (sym && sym->isDefined()) {
-      const InputFile *file = sym->getFile();
-      if (!file)
-        how = "linker";
-      else if (isa<SharedFile>(file))
-        how = "shared=" + digestOf(file);
-      else if (loaded.count(file))
-        how = "=" + digestOf(file);
-      else
-        how = "lto";
-    } else if (sym && sym->isLazy()) {
-      how = "lazy";
+    if (!sym)
+      return "undefined";
+    if (sym->isLazy())
+      return "lazy";
+    if (sym->isUndefined())
+      return sym->isWeak() ? "weak" : "undefined";
+    const InputFile *file = sym->getFile();
+    if (!file)
+      return "linker";
+    if (isa<SharedFile>(file)) {
+      auto it = fileIndex.find(file);
+      return it == fileIndex.end() ? "undefined"
+                                   : "import=" + std::to_string(it->second);
     }
-    os << "name " << how << ' ' << name << '\n';
+    if (r.ltoOutputs.count(file)) {
+      auto it = r.bitcodeDefiner.find(name);
+      if (it == r.bitcodeDefiner.end())
+        return "lto";
+      file = it->second;
+    }
+    auto in = inputIndex.find(file);
+    if (in == inputIndex.end())
+      return "lto";
+    std::string i = std::to_string(in->second);
+    if (!file->archiveName.empty()) {
+      if (auto m = memberOf.find(file->archiveName); m != memberOf.end())
+        return "member=" + std::to_string(m->second) + ":" + i;
+    } else if (auto l = lazyOf.find(std::string(file->getName()));
+               l != lazyOf.end()) {
+      return "member=" + std::to_string(l->second) + ":" + i;
+    }
+    return "obj=" + i;
+  };
+  for (const std::string &name : names) {
+    os << "name " << how(name) << ' ' << name << '\n';
+    ++lines;
   }
 
-  std::error_code ec;
-  raw_fd_ostream file(linkRecord.path, ec, sys::fs::OF_None);
-  if (ec) {
-    error("cannot open --firebox-link-record= file " + linkRecord.path + ": " +
-          ec.message());
-    return;
+  // the sidecars first, so a record never names one that is not there
+  for (auto &[sha, defined] : sidecars) {
+    SmallString<256> to(r.dir);
+    path::append(to, "defines", sha);
+    if (fs::exists(to))
+      continue;
+    std::string text;
+    for (const std::string &name : defined)
+      text += name + "\n";
+    if (!writeLinkRecordFile(to, sealLinkRecord(text, defined.size())))
+      return;
   }
-  file << out;
+  std::string head = "firebox-link-record 3\nbuild " + r.build + "\nlink " +
+                     r.nonce + "\npackage " + r.package + "\nstatus " +
+                     (ok ? "ok" : "failed") + "\noutput " + output + "\n";
+  SmallString<256> to(r.dir);
+  path::append(to, r.build, r.nonce + ".rec");
+  if (writeLinkRecordFile(to, sealLinkRecord(head + body, lines)))
+    fs::remove(r.begun);
+}
+
+// FIREBOX PATCH (firebox#B16 P1-4, R4a): on a Firebox Linux recipe link the
+// clang driver passes --firebox-refuse-legacy-members=<sysroot>, and the link
+// fails on a member it loaded from an archive in a legacy-family directory: a
+// linux module must not hold a legacy object. The test is exact equality of
+// the archive's directory with one of /lib, /usr/lib and /usr/local/lib (bare
+// and under the sysroot) or a legacy multiarch subdirectory of one, so
+// .../wasm32-linux-muslfirebox is not refused for lying under /usr/local/lib.
+// (Moved here from the clang driver's record job, which R4a retired: a refused
+// link is now a failed link, and recorded as one.)
+static std::optional<std::string> refuseLegacySysroot;
+
+static std::string fireboxCanonicalDir(StringRef dir) {
+  SmallString<256> abs(dir);
+  fs::make_absolute(abs);
+  path::remove_dots(abs, /*remove_dot_dot=*/true);
+  SmallString<256> real;
+  if (!fs::real_path(abs, real))
+    return std::string(real);
+  return std::string(abs);
+}
+
+static bool isFireboxLegacyLibDir(StringRef dir, StringRef sysroot) {
+  std::string canon = fireboxCanonicalDir(dir);
+  StringRef parent = path::parent_path(canon);
+  StringRef leaf = path::filename(canon);
+  // a multiarch directory's LTO subdirectory (<dir>/llvm-lto/<version>, which
+  // the driver searches under LTO) belongs to that directory's family
+  if (path::filename(parent) == "llvm-lto")
+    return isFireboxLegacyLibDir(path::parent_path(parent), sysroot);
+  // a legacy multiarch leaf: any wasm triple but the Firebox Linux ones
+  bool legacyLeaf = (leaf.starts_with("wasm32-") || leaf.starts_with("wasm64-")) &&
+                    !leaf.ends_with("-linux-muslfirebox");
+  for (const char *base : {"/lib", "/usr/lib", "/usr/local/lib"})
+    for (const std::string &legacy :
+         {fireboxCanonicalDir(base),
+          fireboxCanonicalDir((sysroot.empty() ? "/" : sysroot).str() + base)})
+      if (canon == legacy || (legacyLeaf && parent == legacy))
+        return true;
+  return false;
+}
+
+static void refuseLegacyMembers() {
+  if (!refuseLegacySysroot)
+    return;
+  auto check = [](const InputFile *f) {
+    if (f->archiveName.empty())
+      return;
+    StringRef dir = path::parent_path(f->archiveName);
+    if (isFireboxLegacyLibDir(dir, *refuseLegacySysroot))
+      error("refusing a Firebox Linux link of " + toString(f) +
+            ", an archive member from the legacy-family directory " + dir +
+            " (firebox#B16)");
+  };
+  for (ObjFile *f : ctx.objectFiles)
+    check(f);
+  for (BitcodeFile *f : ctx.bitcodeFiles)
+    check(f);
 }
 
 void LinkerDriver::addFile(StringRef path) {
   std::optional<MemoryBufferRef> buffer = readFile(path);
-  if (!buffer)
+  if (!buffer) {
+    if (linkRecord.on) // FIREBOX PATCH (firebox#B16 R4a)
+      linkRecord.missing.push_back(std::string(path));
     return;
+  }
   MemoryBufferRef mbref = *buffer;
 
   switch (identify_magic(mbref.getBuffer())) {
@@ -474,9 +770,9 @@ void LinkerDriver::addFile(StringRef path) {
       readImportFile(importFile.str());
 
     if (linkRecord.on) // FIREBOX PATCH (firebox#B16 R)
-      linkRecord.files.push_back(
-          (inWholeArchive ? "whole-archive " : "archive ") +
-          linkRecordDigest(mbref.getBuffer()) + " " + std::string(path));
+      linkRecord.files.push_back({inWholeArchive ? "whole-archive" : "archive",
+                                  linkRecordDigest(mbref.getBuffer()),
+                                  std::string(path)});
 
     auto members = getArchiveMembers(mbref);
 
@@ -506,10 +802,13 @@ void LinkerDriver::addFile(StringRef path) {
   }
   case file_magic::bitcode:
   case file_magic::wasm_object: {
-    if (linkRecord.on && inLib) // FIREBOX PATCH (firebox#B16 R)
-      linkRecord.files.push_back("lazy " + linkRecordDigest(mbref.getBuffer()) +
-                                 " " + std::string(path));
     auto obj = createObjectFile(mbref, "", 0, inLib);
+    // FIREBOX PATCH (firebox#B16 R): a --start-lib object and a shared
+    // library are files on the line; a loose object is an input once loaded
+    if (linkRecord.on && (inLib || isa<SharedFile>(obj)))
+      linkRecord.files.push_back({isa<SharedFile>(obj) ? "shared" : "lazy",
+                                  linkRecordDigest(mbref.getBuffer()),
+                                  std::string(path), obj});
     if (ctx.arg.isStatic && isa<SharedFile>(obj)) {
       error("attempted static link of dynamic object " + path);
       break;
@@ -520,6 +819,9 @@ void LinkerDriver::addFile(StringRef path) {
   case file_magic::unknown:
     if (mbref.getBuffer().starts_with("#STUB")) {
       files.push_back(make<StubFile>(mbref));
+      if (linkRecord.on) // FIREBOX PATCH (firebox#B16 R)
+        linkRecord.files.push_back({"stub", linkRecordDigest(mbref.getBuffer()),
+                                    std::string(path), files.back()});
       break;
     }
     [[fallthrough]];
@@ -559,8 +861,11 @@ static std::optional<std::string> searchLibrary(StringRef name) {
 void LinkerDriver::addLibrary(StringRef name) {
   if (std::optional<std::string> path = searchLibrary(name))
     addFile(saver().save(*path));
-  else
+  else {
+    if (linkRecord.on) // FIREBOX PATCH (firebox#B16 R4a)
+      linkRecord.missing.push_back("-l" + std::string(name));
     error("unable to find library -l" + name, ErrorTag::LibNotFound, {name});
+  }
 }
 
 void LinkerDriver::createFiles(opt::InputArgList &args) {
@@ -1452,18 +1757,23 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   WasmOptTable parser;
   opt::InputArgList args = parser.parse(argsArr.slice(1));
 
-  // FIREBOX PATCH (firebox#B16 R): set before createFiles, which records the
-  // archives on the line.
-  linkRecord = LinkRecordState();
-  linkRecord.path = std::string(args.getLastArgValue(OPT_firebox_link_record));
-  linkRecord.on = !linkRecord.path.empty();
-
   // Interpret these flags early because error()/warn() depend on them.
   auto &errHandler = errorHandler();
   errHandler.errorLimit = args::getInteger(args, OPT_error_limit, 20);
   errHandler.fatalWarnings =
       args.hasFlag(OPT_fatal_warnings, OPT_no_fatal_warnings, false);
   checkZOptions(args);
+
+  // FIREBOX PATCH (firebox#B16 R4a): every link is recorded, set before
+  // createFiles, which records the files on the line. --help, and -v or
+  // --version without a link, are no link (the returns below).
+  linkRecord = LinkRecordState();
+  if (!args.hasArg(OPT_help) && !args.hasArg(OPT_version) &&
+      !(args.hasArg(OPT_v) && !args.hasArg(OPT_INPUT)))
+    beginLinkRecord();
+  refuseLegacySysroot.reset();
+  if (auto *arg = args.getLastArg(OPT_firebox_refuse_legacy_members))
+    refuseLegacySysroot = std::string(arg->getValue());
 
   // Handle --help
   if (args.hasArg(OPT_help)) {
@@ -1622,17 +1932,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Do link-time optimization if given files are LLVM bitcode files.
   // This compiles bitcode files into real object files.
-  if (linkRecord.on) { // FIREBOX PATCH (firebox#B16 R review r2, F2)
-    for (BitcodeFile *f : ctx.bitcodeFiles) {
-      LinkRecordState::Bitcode &b = linkRecord.bitcode[f];
-      b.sha = linkRecordDigest(f->obj->getFileBuffer().getBuffer());
-      for (const lto::InputFile::Symbol &sym : f->obj->symbols()) {
-        if (sym.isUndefined())
-          b.undefined.push_back(std::string(sym.getName()));
-        else if (sym.isGlobal())
-          b.defined.push_back(std::string(sym.getName()));
-      }
-    }
+  if (linkRecord.on) { // FIREBOX PATCH (firebox#B16 R review r2, F2; R4a)
+    for (BitcodeFile *f : ctx.bitcodeFiles)
+      linkRecordBitcode(f);
+    for (Symbol *sym : symtab->symbols())
+      if (sym->isDefined() && sym->getFile() &&
+          isa<BitcodeFile>(sym->getFile()))
+        linkRecord.bitcodeDefiner.emplace(std::string(sym->getName()),
+                                          sym->getFile());
   }
   std::vector<ObjFile *> ltoOutputs = symtab->compileBitcodeFiles();
   linkRecord.ltoOutputs.insert(ltoOutputs.begin(), ltoOutputs.end());
@@ -1672,6 +1979,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (!ctx.arg.relocatable && !ctx.isPic) {
     // Add synthetic dummies for weak undefined functions.  Must happen
     // after LTO otherwise functions may not yet have signatures.
+    if (linkRecord.on) // FIREBOX PATCH (firebox#B16 R4a): still unresolved
+      for (Symbol *sym : symtab->symbols())
+        if (sym->isUndefWeak() && sym->isUsedInRegularObj)
+          linkRecord.weakStubbed.insert(std::string(sym->getName()));
     symtab->handleWeakUndefines();
   }
 
@@ -1695,15 +2006,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   ctx.sym.indirectFunctionTable =
       symtab->resolveIndirectFunctionTable(/*required =*/false);
 
+  refuseLegacyMembers(); // FIREBOX PATCH (firebox#B16 P1-4, R4a)
   if (errorCount())
     return;
 
   // Write the result to the file.
   writeResult();
-
-  // FIREBOX PATCH (firebox#B16 R): only a link that succeeded is recorded.
-  if (linkRecord.on && !errorCount())
-    writeLinkRecordBody();
 }
 
 } // namespace lld::wasm

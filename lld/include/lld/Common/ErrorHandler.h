@@ -172,6 +172,12 @@ public:
 
 [[noreturn]] void exitLld(int val);
 
+// FIREBOX PATCH (firebox#B16 R4a): run once by exitLld, first, so a driver can
+// finish what a fatal error would otherwise cut off (wasm-ld writes the link
+// record of a failed link here). A free variable, not an ErrorHandler member,
+// so the class layout every lld TU compiles against is unchanged.
+extern std::function<void()> exitCallback;
+
 void diagnosticHandler(const llvm::DiagnosticInfo &di);
 void checkError(Error e);
 void checkError(ErrorHandler &eh, Error e);

@@ -435,39 +435,38 @@
 // RUN:   | FileCheck -check-prefix=FBX_SJLJ %s
 // FBX_SJLJ: "-cc1" {{.*}} "-target-feature" "+exception-handling" {{.*}} "-exception-model=wasm"
 
-// The link-input recorder (firebox#B16 R) is off in every user's build: with
-// FIREBOX_LINK_RECORD_DIR unset the driver adds no flag and no job.
+// The link-input recorder (firebox#B16 R, R4a) lives in wasm-ld, which reads
+// FIREBOX_LINK_RECORD_DIR, FIREBOX_LINK_BUILD_ID and FIREBOX_LINK_RECORD_PACKAGE
+// itself, so the driver adds no record flag and no job after the link, ever:
+// a failed link would never reach one. With the record directory unset (every
+// user's build) it adds no Firebox flag at all.
 // RUN: env -u FIREBOX_LINK_RECORD_DIR -u FIREBOX_LINK_RECORD_PACKAGE \
 // RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_REC_OFF %s
-// FBX_REC_OFF-NOT: firebox-link-record
+// FBX_REC_OFF-NOT: "--firebox-
 // FBX_REC_OFF-NOT: --why-extract
 // FBX_REC_OFF-NOT: "-Map
 
-// A recipe build sets it and names its package: wasm-ld writes the body, and
-// a job after the link (and after wasm-opt, when it runs) files the record.
-// The user's own --why-extract, -Map and --trace are passed once, unchanged.
+// A Firebox Linux link of a recipe build: wasm-ld refuses a member of a
+// legacy-family archive (firebox#B16 P1-4), told the sysroot to judge by. The
+// user's own --why-extract, -Map and --trace are passed once, unchanged.
 // RUN: env FIREBOX_LINK_RECORD_DIR=%t.rec FIREBOX_LINK_RECORD_PACKAGE=probe \
 // RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s \
 // RUN:   -Wl,--why-extract=user.why -Wl,-Map=user.map -Wl,--trace 2>&1 \
-// RUN:   | FileCheck -check-prefix=FBX_REC_ON %s
+// RUN:   | FileCheck -check-prefix=FBX_REC_ON -DSYSROOT=%t %s
 // FBX_REC_ON: wasm-ld{{.*}}" "--why-extract=user.why" "-Map=user.map" "--trace"
-// FBX_REC_ON-SAME: "--firebox-link-record=[[BODY:[^"]*\.body]]"
+// FBX_REC_ON-SAME: "--firebox-refuse-legacy-members=[[SYSROOT]]"
 // FBX_REC_ON-NOT: --why-extract
-// FBX_REC_ON: "firebox-link-record" "[[BODY]]" "a.out"
+// FBX_REC_ON-NOT: firebox-link-record
 // RUN: env FIREBOX_LINK_RECORD_DIR=%t.rec FIREBOX_LINK_RECORD_PACKAGE=probe \
 // RUN:   %clang -### --target=wasm32-wasip1 %s 2>&1 | FileCheck -check-prefix=FBX_REC_WASI %s
-// FBX_REC_WASI: wasm-ld{{.*}}" "--firebox-link-record=[[BODY:[^"]*\.body]]"
-// FBX_REC_WASI: "firebox-link-record" "[[BODY]]" "a.out"
+// FBX_REC_WASI-NOT: "--firebox-
 
-// A relocatable link is recorded too (it may copy libc members into a package
-// object); a recipe that sets the directory without a package is refused.
-// RUN: env FIREBOX_LINK_RECORD_DIR=%t.rec FIREBOX_LINK_RECORD_PACKAGE=probe \
+// A relocatable link is refused the same way (it may copy members into a
+// package object). The package is wasm-ld's to check, not the driver's.
+// RUN: env -u FIREBOX_LINK_RECORD_PACKAGE FIREBOX_LINK_RECORD_DIR=%t.rec \
 // RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox -r %s -o %t.part.o 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_REC_R %s
-// FBX_REC_R: wasm-ld{{.*}}" "-r"{{.*}}"--firebox-link-record=[[BODY:[^"]*\.body]]"
-// FBX_REC_R: "firebox-link-record" "[[BODY]]" "{{.*}}.part.o"
-// RUN: env -u FIREBOX_LINK_RECORD_PACKAGE FIREBOX_LINK_RECORD_DIR=%t.rec \
-// RUN:   not %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
-// RUN:   | FileCheck -check-prefix=FBX_REC_NOPKG %s
-// FBX_REC_NOPKG: error: FIREBOX_LINK_RECORD_DIR is set, so FIREBOX_LINK_RECORD_PACKAGE must name the recipe's package (one word)
+// FBX_REC_R: wasm-ld{{.*}}" "-r"{{.*}}"--firebox-refuse-legacy-members=
+// FBX_REC_R-NOT: firebox-link-record
+// FBX_REC_R-NOT: error:

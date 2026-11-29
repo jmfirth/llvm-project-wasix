@@ -14,11 +14,7 @@
 #include "clang/Driver/Driver.h"
 #include "clang/Options/Options.h"
 #include "llvm/Config/llvm-config.h" // for LLVM_VERSION_STRING
-#include "llvm/ADT/StringExtras.h"
 #include "llvm/Option/ArgList.h"
-#include "llvm/Support/MemoryBuffer.h"
-#include "llvm/Support/SHA256.h"
-#include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
@@ -164,162 +160,18 @@ static void rewriteFireboxLinuxLibc(ArgStringList &CmdArgs, const char *LibcSpec
   }
 }
 
-
-// Firebox link records (firebox#B16 R). A recipe build sets
-// FIREBOX_LINK_RECORD_DIR and FIREBOX_LINK_RECORD_PACKAGE; with them unset
-// (every user's build) the driver adds nothing to a link. With them set,
-// wasm-ld's hidden --firebox-link-record writes what the link loaded and how
-// it resolved each name, and this job, run after the link and after wasm-opt,
-// files it as a `firebox-link-record 2` record under
-// <dir>/<sha256 of the final module>/, the bytes the package ships unless a
-// later recipe step rewrites them (scripts/libc-abi-manifest.py
-// `read_link_record` has the grammar). The flags a user may pass themselves
-// (--trace, --why-extract, -Map) are left alone, and none is added. A
-// relocatable (`-r`) link is recorded too, keyed by the object it writes: a
-// later link that loads that object is judged on what it copied (review r2).
-//
-// On a Firebox Linux link the job also refuses an archive member taken from a
-// legacy-family directory (firebox#B16 P1-4): a linux module must not hold a
-// legacy object. The test is exact equality of the member's directory with
-// one of /lib, /usr/lib and /usr/local/lib (bare and under the sysroot) or a
-// legacy multiarch subdirectory of one, so .../wasm32-linux-muslfirebox is
-// not refused for lying under /usr/local/lib.
+// Firebox link records (firebox#B16 R, R4a). wasm-ld itself records every
+// link of a recipe build, a failed one included, when FIREBOX_LINK_RECORD_DIR,
+// FIREBOX_LINK_BUILD_ID and FIREBOX_LINK_RECORD_PACKAGE are set (see
+// finishLinkRecord in lld/wasm/Driver.cpp, and docs/guides/rebuild.md in
+// Firebox). The driver adds nothing for that: a failed link never reaches a
+// job after it, and a link that does not go through this driver (a direct
+// wasm-ld, a `-r` of a build system's own) is recorded the same way. On a
+// Firebox Linux link of a recipe build the driver passes wasm-ld
+// --firebox-refuse-legacy-members=<sysroot> (firebox#B16 P1-4): a linux module
+// must not hold a member of an archive in a legacy-family directory, and
+// wasm-ld, which knows which members it loaded, fails the link on one.
 static const char *const FireboxLinkRecordDirEnv = "FIREBOX_LINK_RECORD_DIR";
-static const char *const FireboxLinkRecordPackageEnv =
-    "FIREBOX_LINK_RECORD_PACKAGE";
-
-static std::string fireboxCanonicalDir(StringRef Dir) {
-  llvm::SmallString<256> Abs(Dir);
-  llvm::sys::fs::make_absolute(Abs);
-  llvm::sys::path::remove_dots(Abs, /*remove_dot_dot=*/true);
-  llvm::SmallString<256> Real;
-  if (!llvm::sys::fs::real_path(Abs, Real))
-    return std::string(Real);
-  return std::string(Abs);
-}
-
-static bool isFireboxLegacyLibDir(StringRef Dir, StringRef SysRoot) {
-  std::string Canon = fireboxCanonicalDir(Dir);
-  StringRef Parent = llvm::sys::path::parent_path(Canon);
-  StringRef Leaf = llvm::sys::path::filename(Canon);
-  // a multiarch directory's LTO subdirectory (<dir>/llvm-lto/<version>, which
-  // the driver searches under LTO) belongs to that directory's family
-  if (llvm::sys::path::filename(Parent) == "llvm-lto")
-    return isFireboxLegacyLibDir(llvm::sys::path::parent_path(Parent), SysRoot);
-  // a legacy multiarch leaf: any wasm triple but the Firebox Linux ones
-  bool LegacyLeaf = (Leaf.starts_with("wasm32-") || Leaf.starts_with("wasm64-")) &&
-                    !Leaf.ends_with("-linux-muslfirebox");
-  for (const char *Base : {"/lib", "/usr/lib", "/usr/local/lib"}) {
-    for (const std::string &Legacy :
-         {fireboxCanonicalDir(Base),
-          fireboxCanonicalDir((SysRoot.empty() ? "/" : SysRoot).str() + Base)})
-      if (Canon == Legacy || (LegacyLeaf && Parent == Legacy))
-        return true;
-  }
-  return false;
-}
-
-namespace {
-class FireboxLinkRecordCommand : public Command {
-  std::string Body, Module, Dir, Package, SysRoot;
-  bool Linux;
-
-public:
-  FireboxLinkRecordCommand(const Action &Source, const Tool &Creator,
-                           const llvm::opt::ArgStringList &Arguments,
-                           ArrayRef<InputInfo> Inputs, const InputInfo &Output,
-                           StringRef Body, StringRef Dir, StringRef Package,
-                           StringRef SysRoot, bool Linux)
-      : Command(Source, Creator, ResponseFileSupport::None(),
-                "firebox-link-record", Arguments, Inputs, Output),
-        Body(Body), Module(Output.getFilename()), Dir(Dir), Package(Package),
-        SysRoot(SysRoot), Linux(Linux) {}
-
-  int Execute(ArrayRef<std::optional<StringRef>>, std::string *ErrMsg,
-              bool *ExecutionFailed) const override {
-    if (ExecutionFailed)
-      *ExecutionFailed = false;
-    auto Fail = [&](const Twine &Why) {
-      llvm::errs() << "error: firebox link record: " << Why << "\n";
-      llvm::sys::fs::remove(Module);
-      return 1;
-    };
-    auto BodyBuf = llvm::MemoryBuffer::getFile(Body);
-    if (!BodyBuf)
-      return Fail("wasm-ld wrote no record body " + Body);
-    auto ModuleBuf = llvm::MemoryBuffer::getFile(Module, /*IsText=*/false,
-                                                 /*RequiresNullTerminator=*/false);
-    if (!ModuleBuf)
-      return Fail("cannot read the linked module " + Module);
-    StringRef BodyText = (*BodyBuf)->getBuffer();
-
-    llvm::SmallVector<StringRef, 64> Lines, Archives;
-    BodyText.split(Lines, '\n', -1, /*KeepEmpty=*/false);
-    for (StringRef L : Lines)
-      if ((L.consume_front("archive ") || L.consume_front("whole-archive ")) &&
-          L.size() > 65)
-        Archives.push_back(L.drop_front(65));
-    for (StringRef L : Lines) {
-      if (!L.consume_front("input "))
-        continue;
-      if (!Linux || L.size() < 65)
-        continue;
-      StringRef Name = L.drop_front(65);
-      for (StringRef A : Archives) {
-        if (Name.size() > A.size() + 2 && Name.starts_with(A) &&
-            Name[A.size()] == '(' && Name.ends_with(")") &&
-            isFireboxLegacyLibDir(llvm::sys::path::parent_path(A), SysRoot))
-          return Fail("refusing a Firebox Linux link of " + Name +
-                      ", an archive member from the legacy-family directory " +
-                      llvm::sys::path::parent_path(A) + " (firebox#B16)");
-      }
-    }
-
-    std::string Sha = llvm::toHex(
-        llvm::SHA256::hash(llvm::arrayRefFromStringRef((*ModuleBuf)->getBuffer())),
-        /*LowerCase=*/true);
-    std::string Head = "firebox-link-record 2\noutput " + Sha + "\npackage " +
-                       Package + "\n";
-    std::string Record = Head + BodyText.str();
-    std::string End = llvm::toHex(
-        llvm::SHA256::hash(llvm::arrayRefFromStringRef(Record)), true);
-    Record += "end " + std::to_string(Lines.size()) + " " + End + "\n";
-    std::string Name =
-        llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(Record)),
-                    true) + ".rec";
-
-    // Written beside the buckets and renamed in, so a reader never sees a
-    // partial record (a stray file in a bucket voids every record in it).
-    llvm::SmallString<256> Pending(Dir), Bucket(Dir), Tmp;
-    llvm::sys::path::append(Pending, ".pending");
-    llvm::sys::path::append(Bucket, Sha);
-    if (auto EC = llvm::sys::fs::create_directories(Pending))
-      return Fail("cannot create " + Pending + ": " + EC.message());
-    if (auto EC = llvm::sys::fs::create_directories(Bucket))
-      return Fail("cannot create " + Bucket + ": " + EC.message());
-    llvm::SmallString<256> Model(Pending);
-    llvm::sys::path::append(Model, "%%%%%%%%%%%%%%%%.rec");
-    int FD;
-    if (auto EC = llvm::sys::fs::createUniqueFile(Model, FD, Tmp))
-      return Fail("cannot create a file in " + Pending + ": " + EC.message());
-    {
-      llvm::raw_fd_ostream OS(FD, /*shouldClose=*/true);
-      OS << Record;
-      OS.close();
-      if (OS.has_error())
-        return Fail("cannot write " + Tmp);
-    }
-    llvm::SmallString<256> Final(Bucket);
-    llvm::sys::path::append(Final, Name);
-    if (auto EC = llvm::sys::fs::rename(Tmp, Final)) {
-      llvm::sys::fs::remove(Tmp);
-      return Fail("cannot file " + Final + ": " + EC.message());
-    }
-    (void)ErrMsg;
-    return 0;
-  }
-};
-} // namespace
 
 void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                                 const InputInfo &Output,
@@ -507,29 +359,14 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     CmdArgs.push_back("--keep-section=target_features");
   }
 
-  // firebox#B16 R: a recipe build's link record (see FireboxLinkRecordCommand).
-  // Only wasm-ld has the flag. A relocatable link ships no module but may copy
-  // libc members into a package object, so it is recorded as well.
-  std::optional<std::string> RecordDir =
-      llvm::sys::Process::GetEnv(FireboxLinkRecordDirEnv);
-  const char *RecordBody = nullptr;
-  std::string RecordPackage;
-  if (RecordDir && !RecordDir->empty() &&
-      llvm::sys::path::stem(Linker).ends_with_insensitive("wasm-ld")) {
-    const Driver &D = ToolChain.getDriver();
-    RecordPackage =
-        llvm::sys::Process::GetEnv(FireboxLinkRecordPackageEnv).value_or("");
-    if (RecordPackage.empty() ||
-        RecordPackage.find_first_of(" \t\n") != std::string::npos)
-      D.Diag(D.getDiags().getCustomDiagID(
-          DiagnosticsEngine::Error,
-          "%0 is set, so %1 must name the recipe's package (one word)"))
-          << FireboxLinkRecordDirEnv << FireboxLinkRecordPackageEnv;
-    RecordBody = C.addTempFile(
-        Args.MakeArgString(D.GetTemporaryPath("link-record", "body")));
-    CmdArgs.push_back(
-        Args.MakeArgString(Twine("--firebox-link-record=") + RecordBody));
-  }
+  // firebox#B16 P1-4 (R4a): see FireboxLinkRecordDirEnv. Only wasm-ld has
+  // the flag.
+  if (IsFireboxLinux &&
+      !llvm::sys::Process::GetEnv(FireboxLinkRecordDirEnv).value_or("").empty() &&
+      llvm::sys::path::stem(Linker).ends_with_insensitive("wasm-ld"))
+    CmdArgs.push_back(Args.MakeArgString(
+        Twine("--firebox-refuse-legacy-members=") +
+        ToolChain.getDriver().SysRoot));
 
   C.addCommand(std::make_unique<Command>(JA, *this,
                                          ResponseFileSupport::AtFileCurCP(),
@@ -558,14 +395,6 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
             Inputs, Output));
       }
     }
-  }
-
-  if (RecordBody) {
-    const Driver &D = ToolChain.getDriver();
-    ArgStringList RecordArgs = {RecordBody, Output.getFilename()};
-    C.addCommand(std::make_unique<FireboxLinkRecordCommand>(
-        JA, *this, RecordArgs, Inputs, Output, RecordBody, *RecordDir,
-        RecordPackage, D.SysRoot, IsFireboxLinux));
   }
 }
 

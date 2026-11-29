@@ -80,7 +80,14 @@ raw_ostream &ErrorHandler::errs() {
   return stderrOS ? *stderrOS : llvm::errs();
 }
 
+std::function<void()> lld::exitCallback; // FIREBOX PATCH (firebox#B16 R4a)
+
 void lld::exitLld(int val) {
+  // FIREBOX PATCH (firebox#B16 R4a): see lld::exitCallback
+  if (std::function<void()> callback = std::move(exitCallback)) {
+    exitCallback = nullptr;
+    callback();
+  }
   if (hasContext()) {
     ErrorHandler &e = errorHandler();
     // Delete any temporary file, while keeping the memory mapping open.

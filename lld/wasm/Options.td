@@ -263,11 +263,14 @@ defm whole_archive: B<"whole-archive",
 
 def why_extract: JJ<"why-extract=">, HelpText<"Print to a file about why archive members are extracted">;
 
-// FIREBOX PATCH (firebox#B16 R): the link-input recorder's linker half. The
-// clang driver passes it only when FIREBOX_LINK_RECORD_DIR is set; see
-// writeLinkRecordBody in Driver.cpp.
-def firebox_link_record: JJ<"firebox-link-record=">, Flags<[HelpHidden]>,
-  HelpText<"Write what this link loaded and how it resolved each name to a file">;
+// FIREBOX PATCH (firebox#B16 P1-4, R4a): the clang driver passes it on a
+// Firebox Linux link of a recipe build; see refuseLegacyMembers in Driver.cpp.
+// (The link recorder itself takes no flag: FIREBOX_LINK_RECORD_DIR,
+// FIREBOX_LINK_BUILD_ID and FIREBOX_LINK_RECORD_PACKAGE turn it on; see
+// finishLinkRecord.)
+def firebox_refuse_legacy_members: JJ<"firebox-refuse-legacy-members=">,
+  Flags<[HelpHidden]>, MetaVarName<"<sysroot>">,
+  HelpText<"Fail on an archive member from a legacy-family library directory">;
 
 defm check_features: BB<"check-features",
     "Check feature compatibility of linked objects (default)",

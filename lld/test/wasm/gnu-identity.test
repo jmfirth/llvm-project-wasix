@@ -1,0 +1,36 @@
+# FIREBOX PATCH (firebox#B43): invoked as the Firebox Linux family's
+# target-prefixed linker (<arch>-unknown-linux-muslfirebox-ld, what
+# `cc -print-prog-name=ld` finds next to the driver), wasm-ld identifies
+# itself as ELF lld does, so libtool's probes (`ld -v` /GNU/, `ld --help`
+# /: supported targets:.* elf/) find a GNU-compatible linker that builds
+# shared libraries. Any other name prints exactly what it did.
+
+# RUN: rm -rf %t && mkdir -p %t
+# RUN: ln -sf wasm-ld %t/wasm32-unknown-linux-muslfirebox-ld
+# RUN: ln -sf wasm-ld %t/wasm64-unknown-linux-muslfirebox-ld
+# RUN: ln -sf wasm-ld %t/wasm32-wasip1-ld
+
+# RUN: %t/wasm32-unknown-linux-muslfirebox-ld -v | FileCheck %s --check-prefix=GNU
+# RUN: %t/wasm64-unknown-linux-muslfirebox-ld --version | FileCheck %s --check-prefix=GNU
+# GNU: LLD {{.*}} (compatible with GNU linkers)
+
+# RUN: %t/wasm32-unknown-linux-muslfirebox-ld --help | FileCheck %s --check-prefix=HELP
+# HELP: wasm32-unknown-linux-muslfirebox-ld: supported targets:{{.*}} elf
+
+## The plain name, and a wasm-prefixed name of another family, are unchanged.
+## (A wasm-prefixed `-ld` is the wasm linker, not the ELF one its "ld" names.)
+# RUN: wasm-ld -v | FileCheck %s --check-prefix=PLAIN
+# RUN: %t/wasm32-wasip1-ld -v | FileCheck %s --check-prefix=PLAIN
+# PLAIN: LLD
+# PLAIN-NOT: GNU
+# RUN: wasm-ld --help | FileCheck %s --check-prefix=PLAINHELP
+# RUN: %t/wasm32-wasip1-ld --help | FileCheck %s --check-prefix=PLAINHELP
+# PLAINHELP-NOT: supported targets
+
+## The prefixed name links wasm.
+# RUN: echo '.globl _start; _start: .functype _start () -> (); end_function' \
+# RUN:   | llvm-mc -filetype=obj -triple=wasm32-unknown-unknown - -o %t/a.o
+# RUN: %t/wasm32-unknown-linux-muslfirebox-ld %t/a.o -o %t/a.wasm
+# RUN: obj2yaml %t/a.wasm | FileCheck %s --check-prefix=WASM
+# WASM: FileHeader:
+# WASM:   Version: 0x1

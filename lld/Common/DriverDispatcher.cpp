@@ -85,6 +85,14 @@ static Flavor parseProgname(StringRef progname) {
   if (progname == "ld")
     return Gnu;
 
+  // FIREBOX PATCH (firebox#B43): a target-prefixed name whose target is a
+  // wasm architecture (wasm32-unknown-linux-muslfirebox-ld, the binutils
+  // `<triple>-ld` shape) names the wasm linker. The token scan below would
+  // pick the ELF driver from its "ld", which cannot read a wasm object.
+  if (progname.starts_with_insensitive("wasm32-") ||
+      progname.starts_with_insensitive("wasm64-"))
+    return Wasm;
+
   // Progname may be something like "lld-gnu". Parse it.
   SmallVector<StringRef, 3> v;
   progname.split(v, "-");

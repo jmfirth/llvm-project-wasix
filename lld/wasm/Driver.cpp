@@ -1282,17 +1282,38 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       args.hasFlag(OPT_fatal_warnings, OPT_no_fatal_warnings, false);
   checkZOptions(args);
 
+  // FIREBOX PATCH (firebox#B43): the Firebox Linux family's linker is
+  // invoked as <arch>-unknown-linux-muslfirebox-ld (the binutils `<triple>-ld`
+  // a Linux cross toolchain has, which `cc -print-prog-name=ld` finds next to
+  // the driver), and under that name it identifies itself as ELF lld does: a
+  // GNU-compatible linker that builds shared libraries. Libtool decides both
+  // from text alone, `ld -v` matching /GNU/ and `ld --help` matching
+  // /: supported targets:.* elf/, and without them builds every library
+  // static-only. Both claims are true of this family's dialect: it takes GNU
+  // ld's shared-library options (-shared, -soname, -rpath, --version-script,
+  // --as-needed, -z defs, --whole-archive). Under any other name the output is
+  // unchanged, so the legacy family's libtool probes keep their answers.
+  StringRef progName = args::getFilenameWithoutExe(argsArr[0]);
+  bool gnuIdentity = progName.contains("-linux-muslfirebox");
+
   // Handle --help
   if (args.hasArg(OPT_help)) {
     parser.printHelp(errHandler.outs(),
                      (std::string(argsArr[0]) + " [options] file...").c_str(),
                      "LLVM Linker", false);
+    if (gnuIdentity)
+      errHandler.outs() << progName
+                        << ": supported targets: wasm32 wasm64 (shared "
+                           "objects in the elf model: -shared, -soname, "
+                           "NEEDED)\n";
     return;
   }
 
   // Handle -v or -version.
   if (args.hasArg(OPT_v) || args.hasArg(OPT_version))
-    errHandler.outs() << getLLDVersion() << "\n";
+    errHandler.outs() << getLLDVersion()
+                      << (gnuIdentity ? " (compatible with GNU linkers)" : "")
+                      << "\n";
 
   // Handle --reproduce
   if (const char *path = getReproduceOption(args)) {

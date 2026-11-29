@@ -263,6 +263,12 @@ defm whole_archive: B<"whole-archive",
 
 def why_extract: JJ<"why-extract=">, HelpText<"Print to a file about why archive members are extracted">;
 
+// FIREBOX PATCH (firebox#B16 R): the link-input recorder's linker half. The
+// clang driver passes it only when FIREBOX_LINK_RECORD_DIR is set; see
+// writeLinkRecordBody in Driver.cpp.
+def firebox_link_record: JJ<"firebox-link-record=">, Flags<[HelpHidden]>,
+  HelpText<"Write what this link loaded and how it resolved each name to a file">;
+
 defm check_features: BB<"check-features",
     "Check feature compatibility of linked objects (default)",
     "Ignore feature compatibility of linked objects">;

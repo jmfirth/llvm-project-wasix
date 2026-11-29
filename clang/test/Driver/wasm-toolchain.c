@@ -434,3 +434,38 @@
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox -mllvm -wasm-enable-sjlj -c %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_SJLJ %s
 // FBX_SJLJ: "-cc1" {{.*}} "-target-feature" "+exception-handling" {{.*}} "-exception-model=wasm"
+
+// The link-input recorder (firebox#B16 R) is off in every user's build: with
+// FIREBOX_LINK_RECORD_DIR unset the driver adds no flag and no job.
+// RUN: env -u FIREBOX_LINK_RECORD_DIR -u FIREBOX_LINK_RECORD_PACKAGE \
+// RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_REC_OFF %s
+// FBX_REC_OFF-NOT: firebox-link-record
+// FBX_REC_OFF-NOT: --why-extract
+// FBX_REC_OFF-NOT: "-Map
+
+// A recipe build sets it and names its package: wasm-ld writes the body, and
+// a job after the link (and after wasm-opt, when it runs) files the record.
+// The user's own --why-extract, -Map and --trace are passed once, unchanged.
+// RUN: env FIREBOX_LINK_RECORD_DIR=%t.rec FIREBOX_LINK_RECORD_PACKAGE=probe \
+// RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s \
+// RUN:   -Wl,--why-extract=user.why -Wl,-Map=user.map -Wl,--trace 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_REC_ON %s
+// FBX_REC_ON: wasm-ld{{.*}}" "--why-extract=user.why" "-Map=user.map" "--trace"
+// FBX_REC_ON-SAME: "--firebox-link-record=[[BODY:[^"]*\.body]]"
+// FBX_REC_ON-NOT: --why-extract
+// FBX_REC_ON: "firebox-link-record" "[[BODY]]" "a.out"
+// RUN: env FIREBOX_LINK_RECORD_DIR=%t.rec FIREBOX_LINK_RECORD_PACKAGE=probe \
+// RUN:   %clang -### --target=wasm32-wasip1 %s 2>&1 | FileCheck -check-prefix=FBX_REC_WASI %s
+// FBX_REC_WASI: wasm-ld{{.*}}" "--firebox-link-record=[[BODY:[^"]*\.body]]"
+// FBX_REC_WASI: "firebox-link-record" "[[BODY]]" "a.out"
+
+// A relocatable link ships no module, so it is not recorded; a recipe that
+// sets the directory without a package is refused.
+// RUN: env FIREBOX_LINK_RECORD_DIR=%t.rec FIREBOX_LINK_RECORD_PACKAGE=probe \
+// RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox -r %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_REC_OFF %s
+// RUN: env -u FIREBOX_LINK_RECORD_PACKAGE FIREBOX_LINK_RECORD_DIR=%t.rec \
+// RUN:   not %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_REC_NOPKG %s
+// FBX_REC_NOPKG: error: FIREBOX_LINK_RECORD_DIR is set, so FIREBOX_LINK_RECORD_PACKAGE must name the recipe's package (one word)

@@ -4,6 +4,13 @@
 ; RUN: llc < %s -mtriple wasm64-unknown-emscripten -asm-verbose=false -disable-wasm-fallthrough-return-opt -wasm-disable-explicit-locals -wasm-keep-registers -verify-machineinstrs | FileCheck %s -DPTR=64 --check-prefix=CHECK --check-prefix=EMSCRIPTEN
 ; RUN: llc < %s -mtriple wasm64-unknown-unknown -asm-verbose=false -disable-wasm-fallthrough-return-opt -wasm-disable-explicit-locals -wasm-keep-registers -verify-machineinstrs | FileCheck %s -DPTR=64 --check-prefix=CHECK --check-prefix=UNKNOWN
 
+; firebox#W2A: wasm64 Firebox Linux passes every variadic argument in a
+; pointer-width slot. The other two RUN lines pin the tool-conventions layout
+; the change must leave alone: legacy wasm64 and wasm32 Firebox Linux.
+; RUN: llc < %s -mtriple wasm64-unknown-linux-muslfirebox -asm-verbose=false -disable-wasm-fallthrough-return-opt -wasm-disable-explicit-locals -wasm-keep-registers -verify-machineinstrs | FileCheck %s --check-prefix=FBX64
+; RUN: llc < %s -mtriple wasm64-wasmer-wasip1 -asm-verbose=false -disable-wasm-fallthrough-return-opt -wasm-disable-explicit-locals -wasm-keep-registers -verify-machineinstrs | FileCheck %s --check-prefix=LEG64
+; RUN: llc < %s -mtriple wasm32-unknown-linux-muslfirebox -asm-verbose=false -disable-wasm-fallthrough-return-opt -wasm-disable-explicit-locals -wasm-keep-registers -verify-machineinstrs | FileCheck %s --check-prefix=FBX32
+
 ; Test varargs constructs.
 
 target triple = "wasm32-unknown-emscripten"
@@ -207,3 +214,102 @@ entry:
 declare void @llvm.va_start(ptr)
 declare void @llvm.va_end(ptr)
 declare void @llvm.va_copy(ptr, ptr)
+
+; ---- firebox#W2A slot layout (FBX64 / LEG64 / FBX32 RUN lines above) ----
+
+declare void @fbx_callee(i32, ...)
+
+; Caller: an i32 is zero-extended into its own 8-byte slot (sign-extended
+; when it carries signext); the pointer and the double follow at 16 and 24.
+; Legacy wasm64 and wasm32 store each argument at its own size: 0, 4, 8, 16.
+; FBX64-LABEL: fbx_caller:
+; FBX64:      i64.const $push[[O3:[0-9]+]]=, 24
+; FBX64-NEXT: i64.add $push[[A3:[0-9]+]]=, $4, $pop[[O3]]
+; FBX64-NEXT: f64.store 0($pop[[A3]]), $3
+; FBX64-NEXT: i64.const $push[[O2:[0-9]+]]=, 16
+; FBX64-NEXT: i64.add $push[[A2:[0-9]+]]=, $4, $pop[[O2]]
+; FBX64-NEXT: i64.store 0($pop[[A2]]), $2
+; FBX64-NEXT: i64.extend_i32_s $push[[S:[0-9]+]]=, $1
+; FBX64-NEXT: i64.store 8($4), $pop[[S]]
+; FBX64-NEXT: i64.extend_i32_u $push[[U:[0-9]+]]=, $0
+; FBX64-NEXT: i64.store 0($4), $pop[[U]]
+; FBX64-NEXT: i32.const $push{{[0-9]+}}=, 0
+; FBX64-NEXT: call fbx_callee, $pop{{[0-9]+}}, $4
+; LEG64-LABEL: fbx_caller:
+; LEG64:      i64.const $push[[O:[0-9]+]]=, 16
+; LEG64-NEXT: i64.add $push[[A:[0-9]+]]=, $4, $pop[[O]]
+; LEG64-NEXT: f64.store 0($pop[[A]]), $3
+; LEG64-NEXT: i64.store 8($4), $2
+; LEG64-NEXT: i32.store 4($4), $1
+; LEG64-NEXT: i32.store 0($4), $0
+; LEG64-NEXT: i32.const $push{{[0-9]+}}=, 0
+; LEG64-NEXT: call fbx_callee, $pop{{[0-9]+}}, $4
+; FBX32-LABEL: fbx_caller:
+; FBX32:      i32.const $push[[O:[0-9]+]]=, 16
+; FBX32-NEXT: i32.add $push[[A:[0-9]+]]=, $4, $pop[[O]]
+; FBX32-NEXT: f64.store 0($pop[[A]]), $3
+; FBX32-NEXT: i32.store 8($4), $2
+; FBX32-NEXT: i32.store 4($4), $1
+; FBX32-NEXT: i32.store 0($4), $0
+define void @fbx_caller(i32 %x, i32 %y, ptr %p, double %d) {
+  call void (i32, ...) @fbx_callee(i32 0, i32 %x, i32 signext %y, ptr %p, double %d)
+  ret void
+}
+
+; A constant int -1 is zero-extended: the slot holds 0x00000000ffffffff, what
+; a 32-bit register write leaves on x86-64 and aarch64.
+; FBX64-LABEL: fbx_caller_const:
+; FBX64:      i64.const $push[[C:[0-9]+]]=, 4294967295
+; FBX64-NEXT: i64.store 0(${{[0-9]+}}), $pop[[C]]
+; LEG64-LABEL: fbx_caller_const:
+; LEG64:      i32.const $push[[C:[0-9]+]]=, -1
+; LEG64-NEXT: i32.store 0(${{[0-9]+}}), $pop[[C]]
+define void @fbx_caller_const() {
+  call void (i32, ...) @fbx_callee(i32 0, i32 -1)
+  ret void
+}
+
+; IR va_arg (custom lowering): an i32 advances a whole slot and is read from
+; its low bytes, with no realignment; legacy aligns to 4 and advances 4.
+; FBX64-LABEL: fbx_arg_i32:
+; FBX64:      i64.load $push[[L:[0-9]+]]=, 0($0)
+; FBX64-NEXT: local.tee $push[[T:[0-9]+]]=, $1=, $pop[[L]]
+; FBX64-NEXT: i64.const $push[[K:[0-9]+]]=, 8
+; FBX64-NEXT: i64.add $push[[N:[0-9]+]]=, $pop[[T]], $pop[[K]]
+; FBX64-NEXT: i64.store 0($0), $pop[[N]]
+; FBX64-NEXT: i32.load $push{{[0-9]+}}=, 0($1)
+; LEG64-LABEL: fbx_arg_i32:
+; LEG64:      i64.const $push{{[0-9]+}}=, -4
+; LEG64:      i64.const $push{{[0-9]+}}=, 4
+; LEG64:      i32.load $push{{[0-9]+}}=, 0($1)
+; FBX32-LABEL: fbx_arg_i32:
+; FBX32:      i32.const $push{{[0-9]+}}=, -4
+; FBX32:      i32.const $push{{[0-9]+}}=, 4
+; FBX32:      i32.load $push{{[0-9]+}}=, 0($1)
+define i32 @fbx_arg_i32(ptr %ap) {
+  %v = va_arg ptr %ap, i32
+  ret i32 %v
+}
+
+; An i64 needs no realignment either: every slot starts 8-aligned.
+; FBX64-LABEL: fbx_arg_i64:
+; FBX64-NOT:  i64.and
+; FBX64:      i64.const $push{{[0-9]+}}=, 8
+; FBX64:      i64.load $push{{[0-9]+}}=, 0($1)
+; LEG64-LABEL: fbx_arg_i64:
+; LEG64:      i64.const $push{{[0-9]+}}=, -8
+; LEG64-NEXT: i64.and
+define i64 @fbx_arg_i64(ptr %ap) {
+  %v = va_arg ptr %ap, i64
+  ret i64 %v
+}
+
+; A type aligned beyond the slot still realigns, and spans its own size.
+; FBX64-LABEL: fbx_arg_fp128:
+; FBX64:      i64.const $push{{[0-9]+}}=, 15
+; FBX64:      i64.const $push{{[0-9]+}}=, -16
+; FBX64:      i64.const $push{{[0-9]+}}=, 16
+define fp128 @fbx_arg_fp128(ptr %ap) {
+  %v = va_arg ptr %ap, fp128
+  ret fp128 %v
+}

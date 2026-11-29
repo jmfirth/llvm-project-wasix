@@ -39,6 +39,20 @@
 #include "llvm/Target/TargetOptions.h"
 using namespace llvm;
 
+// firebox#W2A: on wasm64 Firebox Linux every variadic argument travels in a
+// pointer-width slot, as it does in a register or an 8-byte stack slot on
+// x86-64 and aarch64 Linux. A callee that reads long or size_t where the
+// caller wrote an int (`syscall(SYS_getrandom, buf, 16, 0)`, prctl's
+// arg2..arg5, an ioctl/fcntl argument) then reads the caller's value, and a
+// bare `0` terminator reads as a null pointer. Three places agree on the
+// layout: LowerCall (the caller), LowerVAARG (the IR va_arg instruction) and
+// clang's WebAssemblyABIInfo::EmitVAArg (C va_arg). wasm32 and every other
+// wasm triple keep the tool-conventions layout, where each argument is
+// stored at its own size and alignment.
+static bool hasPointerWidthVarargSlots(const WebAssemblySubtarget &ST) {
+  return ST.hasAddr64() && ST.getTargetTriple().isFireboxLinux();
+}
+
 #define DEBUG_TYPE "wasm-lower"
 
 WebAssemblyTargetLowering::WebAssemblyTargetLowering(
@@ -120,9 +134,11 @@ WebAssemblyTargetLowering::WebAssemblyTargetLowering(
   setOperationAction(ISD::CLEAR_CACHE, MVT::Other, Custom);
 
   // Take the default expansion for va_arg, va_copy, and va_end. There is no
-  // default action for va_start, so we do that custom.
+  // default action for va_start, so we do that custom. va_arg is custom where
+  // variadic slots are pointer-width (hasPointerWidthVarargSlots).
   setOperationAction(ISD::VASTART, MVT::Other, Custom);
-  setOperationAction(ISD::VAARG, MVT::Other, Expand);
+  setOperationAction(ISD::VAARG, MVT::Other,
+                     hasPointerWidthVarargSlots(*Subtarget) ? Custom : Expand);
   setOperationAction(ISD::VACOPY, MVT::Other, Expand);
   setOperationAction(ISD::VAEND, MVT::Other, Expand);
 
@@ -1407,6 +1423,11 @@ WebAssemblyTargetLowering::LowerCall(CallLoweringInfo &CLI,
   CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
 
   if (IsVarArg) {
+    // hasPointerWidthVarargSlots: each argument takes an 8-aligned slot of a
+    // multiple of 8 bytes, and an integer narrower than 64 bits is
+    // zero-extended into it, as a 32-bit register write is on x86-64 and
+    // aarch64. An argument that carries `signext` is sign-extended instead.
+    bool WideSlots = hasPointerWidthVarargSlots(*Subtarget);
     // Outgoing non-fixed arguments are placed in a buffer. First
     // compute their offsets and the total amount of buffer space needed.
     for (unsigned I = NumFixedArgs; I < Outs.size(); ++I) {
@@ -1414,11 +1435,21 @@ WebAssemblyTargetLowering::LowerCall(CallLoweringInfo &CLI,
       SDValue &Arg = OutVals[I];
       EVT VT = Arg.getValueType();
       assert(VT != MVT::iPTR && "Legalized args should be concrete");
+      if (WideSlots && VT.isScalarInteger() && VT.getSizeInBits() < 64) {
+        Arg = DAG.getNode(Out.Flags.isSExt() ? ISD::SIGN_EXTEND
+                                             : ISD::ZERO_EXTEND,
+                          DL, MVT::i64, Arg);
+        VT = MVT::i64;
+      }
       Type *Ty = VT.getTypeForEVT(*DAG.getContext());
       Align Alignment =
           std::max(Out.Flags.getNonZeroOrigAlign(), Layout.getABITypeAlign(Ty));
-      unsigned Offset =
-          CCInfo.AllocateStack(Layout.getTypeAllocSize(Ty), Alignment);
+      uint64_t Size = Layout.getTypeAllocSize(Ty);
+      if (WideSlots) {
+        Alignment = std::max(Alignment, Align(8));
+        Size = alignTo(Size, 8);
+      }
+      unsigned Offset = CCInfo.AllocateStack(Size, Alignment);
       CCInfo.addLoc(CCValAssign::getMem(ArgLocs.size(), VT.getSimpleVT(),
                                         Offset, VT.getSimpleVT(),
                                         CCValAssign::Full));
@@ -1710,6 +1741,8 @@ SDValue WebAssemblyTargetLowering::LowerOperation(SDValue Op,
     return LowerBR_JT(Op, DAG);
   case ISD::VASTART:
     return LowerVASTART(Op, DAG);
+  case ISD::VAARG:
+    return LowerVAARG(Op, DAG);
   case ISD::BlockAddress:
   case ISD::BRIND:
     fail(DL, DAG, "WebAssembly hasn't implemented computed gotos");
@@ -2161,6 +2194,42 @@ SDValue WebAssemblyTargetLowering::LowerVASTART(SDValue Op,
                                     MFI->getVarargBufferVreg(), PtrVT);
   return DAG.getStore(Op.getOperand(0), DL, ArgN, Op.getOperand(1),
                       MachinePointerInfo(SV));
+}
+
+// Only reached where hasPointerWidthVarargSlots holds (see the constructor):
+// SelectionDAG::expandVAArg with LowerCall's slots. Slots start 8-aligned, so
+// only a type aligned beyond 8 realigns, and the list advances by the type's
+// size rounded up to 8. A narrower value is read from the low bytes of its
+// slot (little-endian). This matches clang's EmitVAArg with an 8-byte slot.
+SDValue WebAssemblyTargetLowering::LowerVAARG(SDValue Op,
+                                              SelectionDAG &DAG) const {
+  SDNode *Node = Op.getNode();
+  SDLoc DL(Op);
+  const DataLayout &Layout = DAG.getDataLayout();
+  EVT PtrVT = getPointerTy(Layout);
+  const Value *V = cast<SrcValueSDNode>(Node->getOperand(2))->getValue();
+  EVT VT = Node->getValueType(0);
+  SDValue VAListPtr = Node->getOperand(1);
+  const MaybeAlign MA(Node->getConstantOperandVal(3));
+
+  SDValue VAListLoad = DAG.getLoad(PtrVT, DL, Node->getOperand(0), VAListPtr,
+                                   MachinePointerInfo(V));
+  SDValue VAList = VAListLoad;
+  if (MA && *MA > Align(8)) {
+    VAList = DAG.getNode(ISD::ADD, DL, PtrVT, VAList,
+                         DAG.getConstant(MA->value() - 1, DL, PtrVT));
+    VAList = DAG.getNode(ISD::AND, DL, PtrVT, VAList,
+                         DAG.getSignedConstant(-(int64_t)MA->value(), DL,
+                                               PtrVT));
+  }
+  uint64_t Size = alignTo(
+      Layout.getTypeAllocSize(VT.getTypeForEVT(*DAG.getContext())).getFixedValue(),
+      8);
+  SDValue Next = DAG.getNode(ISD::ADD, DL, PtrVT, VAList,
+                             DAG.getConstant(Size, DL, PtrVT));
+  SDValue Store = DAG.getStore(VAListLoad.getValue(1), DL, Next, VAListPtr,
+                               MachinePointerInfo(V));
+  return DAG.getLoad(VT, DL, Store, VAList, MachinePointerInfo());
 }
 
 SDValue WebAssemblyTargetLowering::LowerIntrinsic(SDValue Op,

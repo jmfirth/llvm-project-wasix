@@ -160,9 +160,15 @@ RValue WebAssemblyABIInfo::EmitVAArg(CodeGenFunction &CGF, Address VAListAddr,
   bool IsIndirect = isAggregateTypeForABI(Ty) &&
                     !isEmptyRecord(getContext(), Ty, true) &&
                     !isSingleElementStruct(Ty, getContext());
+  // firebox#W2A: wasm64 Firebox Linux passes every variadic argument in a
+  // pointer-width slot, the backend's hasPointerWidthVarargSlots layout
+  // (WebAssemblyTargetLowering::LowerCall writes it, LowerVAARG reads it for
+  // the IR va_arg instruction). Every other wasm triple keeps 4-byte slots.
+  const llvm::Triple &T = getTarget().getTriple();
+  unsigned SlotSize = T.isWasm() && T.isArch64Bit() && T.isFireboxLinux() ? 8 : 4;
   return emitVoidPtrVAArg(CGF, VAListAddr, Ty, IsIndirect,
                           getContext().getTypeInfoInChars(Ty),
-                          CharUnits::fromQuantity(4),
+                          CharUnits::fromQuantity(SlotSize),
                           /*AllowHigherAlign=*/true, Slot);
 }
 

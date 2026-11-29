@@ -71,3 +71,31 @@ d:
 .int8 43
 .int8 11
 .ascii "bulk-memory"
+
+## As the family's system linker, -l searches GNU ld's default directories (the
+## family's multiarch dirs of the linked width, under --sysroot) after every -L.
+# RUN: mkdir -p %t/root/usr/lib/wasm32-linux-muslfirebox %t/root/usr/lib/wasm64-linux-muslfirebox %t/root/usr/lib %t/L
+# RUN: echo '.globl lm_fn; lm_fn: .functype lm_fn () -> (); end_function' \
+# RUN:   | llvm-mc -filetype=obj -triple=wasm32-unknown-unknown - -o %t/lm.o
+# RUN: llvm-ar rcs %t/root/usr/lib/wasm32-linux-muslfirebox/libm.a %t/lm.o
+# RUN: %t/wasm32-unknown-linux-muslfirebox-ld --sysroot=%t/root -shared %t/a.o -lm -o %t/f.so --verbose 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=DEFDIR
+# DEFDIR: Loading: {{.*}}root/usr/lib/wasm32-linux-muslfirebox/libm.a
+## A -L directory wins over the defaults.
+# RUN: cp %t/root/usr/lib/wasm32-linux-muslfirebox/libm.a %t/L/libm.a
+# RUN: %t/wasm32-unknown-linux-muslfirebox-ld --sysroot=%t/root -shared %t/a.o -L%t/L -lm -o %t/f.so --verbose 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=LFIRST
+# LFIRST: Loading: {{.*}}L/libm.a
+## Only the family's multiarch dirs: a library only in <root>/usr/lib (the
+## legacy family's) is not found, nor is one of the other width.
+# RUN: mv %t/root/usr/lib/wasm32-linux-muslfirebox/libm.a %t/root/usr/lib/libm.a
+# RUN: not %t/wasm32-unknown-linux-muslfirebox-ld --sysroot=%t/root -shared %t/a.o -lm -o %t/f.so 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=NOLM
+# RUN: cp %t/root/usr/lib/libm.a %t/root/usr/lib/wasm64-linux-muslfirebox/libm.a
+# RUN: not %t/wasm32-unknown-linux-muslfirebox-ld --sysroot=%t/root -shared %t/a.o -lm -o %t/f.so 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=NOLM
+# NOLM: unable to find library -lm
+## Plain wasm-ld has no default directories.
+# RUN: mv %t/root/usr/lib/libm.a %t/root/usr/lib/wasm32-linux-muslfirebox/libm.a
+# RUN: not wasm-ld --sysroot=%t/root -shared --experimental-pic --shared-memory --unresolved-symbols=import-dynamic %t/a.o -lm -o %t/f.so 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=NOLM

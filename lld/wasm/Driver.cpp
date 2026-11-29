@@ -997,6 +997,24 @@ static void readConfigs(opt::InputArgList &args) {
       error("invalid target architecture: " + s);
   }
 
+  // FIREBOX PATCH (firebox#H3V): as the Linux family's system linker, `ld`
+  // searches GNU ld's default directories after every -L, as GNU ld does
+  // from its emulation script's SEARCH_DIR("=...") entries: a bare
+  // `ld -shared ... -lm` (perl's XS links) finds the family's libm. They are
+  // the family's multiarch directories of the width being linked (a wasm64
+  // link needs -mwasm64, so the width is known here), under --sysroot, and
+  // nothing else: /usr/lib itself holds the legacy family's libraries, which
+  // the loader would refuse in a linux process. The driver passes its own
+  // -L, which comes first.
+  if (ctx.arg.gnuDialect) {
+    StringRef root = args.getLastArgValue(OPT_sysroot);
+    StringRef multiarch = ctx.arg.is64.value_or(false)
+                              ? "wasm64-linux-muslfirebox"
+                              : "wasm32-linux-muslfirebox";
+    for (StringRef dir : {"/usr/local/lib/", "/lib/", "/usr/lib/"})
+      ctx.arg.searchPaths.push_back(saver().save(root + dir + multiarch));
+  }
+
   // --threads= takes a positive integer and provides the default value for
   // --thinlto-jobs=.
   if (auto *arg = args.getLastArg(OPT_threads)) {

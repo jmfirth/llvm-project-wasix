@@ -188,6 +188,9 @@ defm allow_shlib_undefined: B<"allow-shlib-undefined",
 // GNU ld's -f NAME, also joined (-fNAME), which bfd's getopt accepts and ELF
 // lld's Separate alias does not: perl's Configure passes ccflags'
 // -fstack-protector-strong to a bare `ld` (firebox#H3V).
+// FIREBOX PATCH (firebox#H3V): the root GNU ld's default search directories
+// are under (its SEARCH_DIR("=...") entries); see Driver.cpp.
+defm sysroot: Eq<"sysroot", "Set the system root">;
 defm auxiliary: Eq<"auxiliary",
     "Set DT_AUXILIARY (ignored with a warning: a wasm module has no filters)">;
 def: JoinedOrSeparate<["-"], "f">, Alias<auxiliary>,

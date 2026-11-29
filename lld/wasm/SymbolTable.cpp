@@ -387,7 +387,31 @@ Symbol *SymbolTable::addSharedFunction(StringRef name, uint32_t flags,
     checkSig = ud->isCalledDirectly;
 
   if (checkSig && !signatureMatches(existingFunction, sig)) {
-    if (ctx.arg.shlibSigCheck) {
+    if (ctx.arg.shlibSigCheck && isa<UndefinedFunction>(existingFunction)) {
+      // A direct call whose signature disagrees with a shared library's
+      // definition is handled exactly as one that disagrees with an object's
+      // (addDefinedFunction): the definition becomes a variant and the
+      // primary symbol, and handleSymbolVariants() later warns and gives the
+      // mismatched call site an `unreachable` stub of its own signature. C
+      // has no link-time signature check against a shared library, so
+      // autoconf's `char F (); int main (void) { return F (); }` probe of a
+      // REAL libc function must link (F is present) on Firebox Linux as on
+      // Linux; failing it made every AC_CHECK_FUNC against the provider
+      // answer "no" (firebox#B16 L10, MEASURED by L2 on jemalloc-sys). The
+      // wrong prototype is undefined behaviour there; here it traps at the
+      // call, as it does against an object. A correctly typed caller still
+      // binds to the shared definition and imports it with ITS type, and a
+      // mismatched caller imports nothing, so no import ever carries a type
+      // the definition does not have. --no-shlib-sigcheck keeps upstream's
+      // meaning below.
+      Symbol *variant;
+      if (getFunctionVariant(s, sig, file, &variant) ||
+          !isa<DefinedFunction>(variant))
+        replaceSymbol<SharedFunctionSymbol>(variant, name, flags, file, sig);
+      replace(name, variant);
+      return variant;
+    } else if (ctx.arg.shlibSigCheck) {
+      // Two shared libraries disagree about the definition itself.
       reportFunctionSignatureMismatch(name, existingFunction, sig, file);
     } else {
       // With --no-shlib-sigcheck we ignore the signature of the function as
@@ -695,13 +719,12 @@ Symbol *SymbolTable::addUndefinedFunction(StringRef name,
       existingFunction->signature = sig;
     auto *existingUndefined = dyn_cast<UndefinedFunction>(existingFunction);
     if (isCalledDirectly && !signatureMatches(existingFunction, sig)) {
-      if (existingFunction->isShared()) {
-        // Special handling for when the existing function is a shared symbol
-        if (ctx.arg.shlibSigCheck) {
-          reportFunctionSignatureMismatch(name, existingFunction, sig, file);
-        } else {
-          existingFunction->signature = sig;
-        }
+      // A shared definition seen before the call site: under --shlib-sigcheck
+      // the call site takes a variant below, as against an object's
+      // definition (see addSharedFunction for the other order; firebox#B16
+      // L10).
+      if (existingFunction->isShared() && !ctx.arg.shlibSigCheck) {
+        existingFunction->signature = sig;
       }
       // If the existing undefined functions is not called directly then let
       // this one take precedence.  Otherwise the existing function is either
@@ -1088,14 +1111,21 @@ void SymbolTable::handleSymbolVariants() {
     }
 #endif
 
-    // Find the one definition.
-    DefinedFunction *defined = nullptr;
+    // Find the one definition: a local one if any, else a shared library's
+    // (firebox#B16 L10, the variant addSharedFunction registers).
+    FunctionSymbol *defined = nullptr;
     for (auto *symbol : variants) {
       if (auto f = dyn_cast<DefinedFunction>(symbol)) {
         defined = f;
         break;
       }
     }
+    if (!defined)
+      for (auto *symbol : variants)
+        if (auto f = dyn_cast<SharedFunctionSymbol>(symbol)) {
+          defined = f;
+          break;
+        }
 
     // If there are no definitions, and the undefined symbols disagree on
     // the signature, there is not we can do since we don't know which one

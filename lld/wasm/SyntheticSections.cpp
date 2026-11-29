@@ -72,10 +72,17 @@ void DylinkSection::writeBody() {
     sub.writeTo(os);
   }
 
-  if (ctx.sharedFiles.size()) {
+  // FIREBOX PATCH (firebox#4AK): a library linked under --as-needed that
+  // nothing referenced is not recorded (SharedFile::isNeeded). Without
+  // --as-needed every input is needed, so this is upstream's list unchanged.
+  SmallVector<SharedFile *, 0> needed;
+  for (auto *so : ctx.sharedFiles)
+    if (so->isNeeded)
+      needed.push_back(so);
+  if (needed.size()) {
     SubSection sub(WASM_DYLINK_NEEDED);
-    writeUleb128(sub.os, ctx.sharedFiles.size(), "Needed");
-    for (auto *so : ctx.sharedFiles)
+    writeUleb128(sub.os, needed.size(), "Needed");
+    for (auto *so : needed)
       writeStr(sub.os, so->neededName(), "so name"); // FIREBOX PATCH (firebox#CTX)
     sub.writeTo(os);
   }

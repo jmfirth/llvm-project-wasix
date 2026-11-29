@@ -126,6 +126,7 @@ std::pair<Symbol *, bool> SymbolTable::insertName(StringRef name) {
   sym->traced = trace;
   sym->forceExport = false;
   sym->referenced = !ctx.arg.gcSections;
+  sym->nonWeakRef = false;
   symVector.emplace_back(sym);
   return {sym, true};
 }
@@ -638,6 +639,17 @@ static void setImportAttributes(T *existing,
   }
 }
 
+// FIREBOX PATCH (firebox#4AK): records a regular reference's binding for
+// --as-needed (see Symbol::nonWeakRef). Regular means what insert() counts as
+// one, plus bitcode: ELF counts a bitcode reference the same way.
+static void noteReference(Symbol *s, uint32_t flags, const InputFile *file) {
+  if ((flags & WASM_SYMBOL_BINDING_MASK) == WASM_SYMBOL_BINDING_WEAK)
+    return;
+  if (!file || file->kind() == InputFile::ObjectKind ||
+      file->kind() == InputFile::BitcodeKind)
+    s->nonWeakRef = true;
+}
+
 Symbol *SymbolTable::addUndefinedFunction(StringRef name,
                                           std::optional<StringRef> importName,
                                           std::optional<StringRef> importModule,
@@ -655,6 +667,7 @@ Symbol *SymbolTable::addUndefinedFunction(StringRef name,
   std::tie(s, wasInserted) = insert(name, file);
   if (s->traced)
     printTraceSymbolUndefined(name, file);
+  noteReference(s, flags, file);
 
   auto replaceSym = [&]() {
     replaceSymbol<UndefinedFunction>(s, name, importName, importModule, flags,
@@ -757,6 +770,7 @@ Symbol *SymbolTable::addUndefinedData(StringRef name, uint32_t flags,
   std::tie(s, wasInserted) = insert(name, file);
   if (s->traced)
     printTraceSymbolUndefined(name, file);
+  noteReference(s, flags, file);
 
   if (wasInserted) {
     replaceSymbol<UndefinedData>(s, name, flags, file);

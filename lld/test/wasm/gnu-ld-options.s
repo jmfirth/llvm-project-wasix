@@ -1,0 +1,38 @@
+# FIREBOX PATCH (firebox#4AK): GNU ld options Linux build systems pass on
+# shared links that ask for a property every wasm module already has. They
+# are accepted silently, where GNU ld accepts them, and change no byte of the
+# output; the ones that ask for something wasm-ld cannot do are refused.
+
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown -o %t.o %s
+## (Both links write %t.so: the output name is in the name section.)
+# RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so && mv %t.so %t.base.so
+# RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so --hash-style=gnu \
+# RUN:   --hash-style=sysv -hash-style=both --enable-new-dtags --allow-shlib-undefined \
+# RUN:   -z nodelete -znodelete -z now -z noexecstack 2>&1 | count 0
+# RUN: cmp %t.base.so %t.so
+
+# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --hash-style=elf 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=HASH
+# HASH: error: unknown --hash-style: elf
+
+## DT_RPATH's search order is not what the loader gives a runtime path.
+# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --disable-new-dtags 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=RPATH
+# RPATH: error: unknown argument: --disable-new-dtags
+
+## wasm-ld has no check of a shared library's undefined symbols to enable.
+# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --no-allow-shlib-undefined 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=SHLIB
+# SHLIB: error: --no-allow-shlib-undefined is not supported
+
+## -z keywords wasm cannot honor still warn.
+# RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so -z lazy -z execstack 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=ZWARN
+# ZWARN: warning: unknown -z value: lazy
+# ZWARN: warning: unknown -z value: execstack
+
+.globl foo
+foo:
+  .functype foo () -> (i32)
+  i32.const 0
+  end_function

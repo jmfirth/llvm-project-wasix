@@ -174,6 +174,41 @@ defm wrap: Eq<"wrap", "Use wrapper functions for symbol">,
 def z: JoinedOrSeparate<["-"], "z">, MetaVarName<"<option>">,
   HelpText<"Linker option extensions">;
 
+// FIREBOX PATCH (firebox#4AK, #E2H): the GNU ld options Linux build systems
+// pass on shared links, spelled as ELF lld spells them. Each one either has a
+// wasm meaning, implemented in Driver.cpp, or is accepted because the property
+// it asks for is already what every wasm module has; the reason is at each
+// use. An ELF option that would ask for something wasm cannot do stays
+// unknown, so wasm-ld refuses it loudly.
+defm allow_shlib_undefined: B<"allow-shlib-undefined",
+    "Allow unresolved references in shared libraries (wasm-ld never checks "
+    "them; the loader binds them)",
+    "Diagnose unresolved references in shared libraries (not supported)">;
+
+defm as_needed: B<"as-needed",
+    "Only record NEEDED for shared libraries if used",
+    "Always record NEEDED for shared libraries (default)">;
+
+def enable_new_dtags: F<"enable-new-dtags">,
+  HelpText<"Record runtime paths with DT_RUNPATH semantics (default; the only "
+           "kind dylink.0 has)">;
+
+defm exclude_libs: Eq<"exclude-libs",
+    "Exclude static libraries from automatic export">;
+
+defm hash_style: Eq<"hash-style",
+    "Specify hash style (sysv, gnu or both); wasm has no symbol hash table">;
+
+def no_undefined: F<"no-undefined">,
+  HelpText<"Report unresolved symbols even if the linker is creating a shared "
+           "library">;
+
+defm undefined_version: B<"undefined-version",
+    "Allow unused version in version script (default, as GNU ld)",
+    "Report version scripts that refer to undefined symbols">;
+
+defm version_script: Eq<"version-script", "Read a version script">;
+
 // The follow flags are unique to wasm
 
 def allow_undefined: F<"allow-undefined">,

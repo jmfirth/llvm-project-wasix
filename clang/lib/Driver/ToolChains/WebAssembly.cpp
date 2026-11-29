@@ -16,6 +16,7 @@
 #include "llvm/Config/llvm-config.h" // for LLVM_VERSION_STRING
 #include "llvm/Option/ArgList.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/VirtualFileSystem.h"
@@ -171,7 +172,44 @@ static void rewriteFireboxLinuxLibc(ArgStringList &CmdArgs, const char *LibcSpec
 // --firebox-refuse-legacy-members=<sysroot> (firebox#B16 P1-4): a linux module
 // must not hold a member of an archive in a legacy-family directory, and
 // wasm-ld, which knows which members it loaded, fails the link on one.
+//
+// A record's `output` is the sha of what wasm-ld wrote, and the driver then
+// rewrites that file in place with wasm-opt, so the module a package ships is
+// not the one the record names (firebox#B16 R4c). Under the conditions wasm-ld
+// records on, the driver therefore runs each post-link rewrite through itself,
+// `clang --firebox-record-rewrite <in> <out> -- <tool argv>` (see
+// ExecuteFireboxRecordRewrite in clang/tools/driver/driver.cpp), which hashes
+// the input, runs the tool, hashes the output and files a
+// `firebox-link-rewrite 1` beside the build's records, so a reader can chain
+// a shipped module back to its link. A build that does not record (every
+// user's) keeps today's command line byte for byte.
 static const char *const FireboxLinkRecordDirEnv = "FIREBOX_LINK_RECORD_DIR";
+static const char *const FireboxLinkBuildEnv = "FIREBOX_LINK_BUILD_ID";
+static const char *const FireboxLinkPackageEnv = "FIREBOX_LINK_RECORD_PACKAGE";
+
+// wasm-ld's recording conditions (linkRecordBuildBegun and beginLinkRecord in
+// lld/wasm/Driver.cpp): the three variables set, and
+// $FIREBOX_LINK_RECORD_DIR/../begin naming this build. The variables' values
+// are wasm-ld's to judge; a bad one fails the link before any rewrite.
+static bool fireboxLinkRecording() {
+  std::string Dir =
+      llvm::sys::Process::GetEnv(FireboxLinkRecordDirEnv).value_or("");
+  std::string Build =
+      llvm::sys::Process::GetEnv(FireboxLinkBuildEnv).value_or("");
+  if (Dir.empty() || Build.empty() ||
+      llvm::sys::Process::GetEnv(FireboxLinkPackageEnv).value_or("").empty())
+    return false;
+  llvm::SmallString<256> Begin(Dir);
+  llvm::sys::path::append(Begin, "..", "begin");
+  auto MB = llvm::MemoryBuffer::getFile(Begin, /*IsText=*/true);
+  if (!MB)
+    return false;
+  llvm::SmallVector<StringRef, 8> Lines;
+  (*MB)->getBuffer().split(Lines, '\n', /*MaxSplit=*/8);
+  return Lines.size() > 2 && Lines[0] == "firebox-build-begin 1" &&
+         llvm::is_contained(ArrayRef(Lines).drop_front().drop_back(),
+                            "build " + Build);
+}
 
 void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                                 const InputInfo &Output,
@@ -390,9 +428,23 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
         OptArgs.push_back(Args.MakeArgString(llvm::Twine("-O") + OOpt));
         OptArgs.push_back("-o");
         OptArgs.push_back(Output.getFilename());
-        C.addCommand(std::make_unique<Command>(
-            JA, *this, ResponseFileSupport::AtFileCurCP(), WasmOpt, OptArgs,
-            Inputs, Output));
+        if (fireboxLinkRecording()) {
+          // firebox#B16 R4c: see FireboxLinkRecordDirEnv. No response file:
+          // the mode is recognized before clang expands one, so the tool's
+          // argv reaches it verbatim.
+          ArgStringList RecArgs = {"--firebox-record-rewrite",
+                                   Output.getFilename(), Output.getFilename(),
+                                   "--", WasmOpt};
+          RecArgs.append(OptArgs.begin(), OptArgs.end());
+          C.addCommand(std::make_unique<Command>(
+              JA, *this, ResponseFileSupport::None(),
+              ToolChain.getDriver().getClangProgramPath(), RecArgs, Inputs,
+              Output));
+        } else {
+          C.addCommand(std::make_unique<Command>(
+              JA, *this, ResponseFileSupport::AtFileCurCP(), WasmOpt, OptArgs,
+              Inputs, Output));
+        }
       }
     }
   }

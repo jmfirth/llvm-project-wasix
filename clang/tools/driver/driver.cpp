@@ -28,6 +28,7 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Config/llvm-config.h" // for LLVM_ON_UNIX
 #include "llvm/Option/ArgList.h"
@@ -40,10 +41,13 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/IOSandbox.h"
 #include "llvm/Support/LLVMDriver.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/PrettyStackTrace.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/Program.h"
+#include "llvm/Support/RandomNumberGenerator.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/StringSaver.h"
 #include "llvm/Support/TargetSelect.h"
@@ -88,6 +92,149 @@ extern int cc1as_main(ArrayRef<const char *> Argv, const char *Argv0,
 extern int cc1gen_reproducer_main(ArrayRef<const char *> Argv,
                                   const char *Argv0, void *MainAddr,
                                   const llvm::ToolContext &);
+
+// FIREBOX PATCH (firebox#B16 R4c): `clang --firebox-record-rewrite <in> <out>
+// -- <tool> <args...>`, the post-link rewrite recorder. The wasm driver runs
+// a rewrite of a linked module (today wasm-opt, in place) through this mode
+// only under wasm-ld's recording conditions (fireboxLinkRecording in
+// clang/lib/Driver/ToolChains/WebAssembly.cpp), so a wasm-ld record's
+// `output` can be chained to the module the build ships. The mode hashes
+// <in>, runs the tool, hashes <out> and files, under FIREBOX_LINK_RECORD_DIR
+// the way wasm-ld files its records (written whole under .pending/ and
+// renamed in), <build id>/<32 random hex>.rewrite:
+//   firebox-link-rewrite 1
+//   build <build id>
+//   package <the recipe's package>
+//   rewrite <sha256 of <in> before> <sha256 of <out> after> <the tool's path>
+//   end 3 <sha256 of every byte before this line>
+// The tool's path is the rest of its line, as the driver ran it. A tool that
+// fails, or does not run, leaves no file, and the mode exits with its status.
+// A variable wasm-ld would refuse fails the mode the same way.
+static void fireboxRewriteError(const Twine &Msg) {
+  llvm::errs() << "clang: error: firebox link rewrite: " << Msg << '\n';
+}
+
+static std::optional<std::string> fireboxRewriteDigest(StringRef Path) {
+  auto MB = llvm::MemoryBuffer::getFile(Path, /*IsText=*/false,
+                                        /*RequiresNullTerminator=*/false);
+  if (!MB) {
+    fireboxRewriteError("cannot read " + Path + ": " + MB.getError().message());
+    return std::nullopt;
+  }
+  return llvm::toHex(
+      llvm::SHA256::hash(llvm::arrayRefFromStringRef((*MB)->getBuffer())),
+      /*LowerCase=*/true);
+}
+
+static int ExecuteFireboxRecordRewrite(ArrayRef<const char *> Argv) {
+  if (Argv.size() < 6 || StringRef(Argv[4]) != "--") {
+    fireboxRewriteError(
+        "usage: --firebox-record-rewrite <in> <out> -- <tool> [args...]");
+    return 1;
+  }
+  StringRef In = Argv[2], Out = Argv[3], Tool = Argv[5];
+  std::string Dir =
+      llvm::sys::Process::GetEnv("FIREBOX_LINK_RECORD_DIR").value_or("");
+  std::string Build =
+      llvm::sys::Process::GetEnv("FIREBOX_LINK_BUILD_ID").value_or("");
+  std::string Package =
+      llvm::sys::Process::GetEnv("FIREBOX_LINK_RECORD_PACKAGE").value_or("");
+  // wasm-ld's own checks (beginLinkRecord in lld/wasm/Driver.cpp)
+  auto IsWord = [](StringRef S) {
+    return !S.empty() && llvm::all_of(S, [](char C) {
+      return llvm::isPrint(C) && C != ' ';
+    });
+  };
+  if (!llvm::sys::path::is_absolute(Dir)) {
+    fireboxRewriteError("FIREBOX_LINK_RECORD_DIR=" + Dir +
+                        " must be an absolute directory");
+    return 1;
+  }
+  if (Build.empty() || Build.front() == '.' || Build == "defines" ||
+      !llvm::all_of(Build, [](char C) {
+        return llvm::isAlnum(C) || C == '.' || C == '_' || C == '-' ||
+               C == '+';
+      })) {
+    fireboxRewriteError("FIREBOX_LINK_BUILD_ID=" + Build + " is no build id");
+    return 1;
+  }
+  if (!IsWord(Package)) {
+    fireboxRewriteError(
+        "FIREBOX_LINK_RECORD_PACKAGE must name the recipe's package");
+    return 1;
+  }
+  if (Tool.contains('\n')) {
+    fireboxRewriteError("a tool path holds a newline");
+    return 1;
+  }
+  std::optional<std::string> Before = fireboxRewriteDigest(In);
+  if (!Before)
+    return 1;
+
+  SmallVector<StringRef, 8> ToolArgv(Argv.begin() + 5, Argv.end());
+  std::string ErrMsg;
+  bool ExecFailed = false;
+  int RC = llvm::sys::ExecuteAndWait(Tool, ToolArgv, /*Env=*/std::nullopt,
+                                     /*Redirects=*/{}, /*SecondsToWait=*/0,
+                                     /*MemoryLimit=*/0, &ErrMsg, &ExecFailed);
+  if (RC != 0) {
+    if (ExecFailed || RC < 0)
+      fireboxRewriteError(Tool + ": " +
+                          (ErrMsg.empty() ? "did not run" : ErrMsg));
+    return RC > 0 ? RC : 1;
+  }
+
+  std::optional<std::string> After = fireboxRewriteDigest(Out);
+  if (!After)
+    return 1;
+  uint8_t Raw[16];
+  if (std::error_code EC = llvm::getRandomBytes(Raw, sizeof(Raw))) {
+    fireboxRewriteError("no random nonce: " + EC.message());
+    return 1;
+  }
+  SmallString<256> BuildDir(Dir), Pending(Dir);
+  llvm::sys::path::append(BuildDir, Build);
+  llvm::sys::path::append(Pending, ".pending");
+  for (const SmallString<256> &D : {BuildDir, Pending})
+    if (std::error_code EC = llvm::sys::fs::create_directories(D)) {
+      fireboxRewriteError("cannot create " + D + ": " + EC.message());
+      return 1;
+    }
+  std::string Text = "firebox-link-rewrite 1\nbuild " + Build +
+                     "\npackage " + Package + "\nrewrite " + *Before + " " +
+                     *After + " " + Tool.str() + "\n";
+  Text += "end 3 " +
+          llvm::toHex(llvm::SHA256::hash(llvm::arrayRefFromStringRef(Text)),
+                      /*LowerCase=*/true) +
+          "\n";
+  SmallString<256> Model(Pending), Tmp, To(BuildDir);
+  llvm::sys::path::append(Model, "%%%%%%%%%%%%%%%%.tmp");
+  llvm::sys::path::append(To, llvm::toHex(Raw, /*LowerCase=*/true) +
+                                  ".rewrite");
+  int FD;
+  if (std::error_code EC = llvm::sys::fs::createUniqueFile(Model, FD, Tmp)) {
+    fireboxRewriteError("cannot create a file in " + Pending + ": " +
+                        EC.message());
+    return 1;
+  }
+  {
+    llvm::raw_fd_ostream OS(FD, /*shouldClose=*/true);
+    OS << Text;
+    OS.close();
+    if (OS.has_error()) {
+      OS.clear_error();
+      llvm::sys::fs::remove(Tmp);
+      fireboxRewriteError("cannot write " + Tmp);
+      return 1;
+    }
+  }
+  if (std::error_code EC = llvm::sys::fs::rename(Tmp, To)) {
+    llvm::sys::fs::remove(Tmp);
+    fireboxRewriteError("cannot file " + To + ": " + EC.message());
+    return 1;
+  }
+  return 0;
+}
 
 static void insertTargetAndModeArgs(const ParsedClangName &NameParts,
                                     SmallVectorImpl<const char *> &ArgVector,
@@ -245,6 +392,11 @@ int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContext) {
 
   if (llvm::sys::Process::FixupStandardFileDescriptors())
     return 1;
+
+  // FIREBOX PATCH (firebox#B16 R4c): before response-file expansion, so the
+  // rewrite tool's argv is passed on verbatim.
+  if (Args.size() >= 2 && StringRef(Args[1]) == "--firebox-record-rewrite")
+    return ExecuteFireboxRecordRewrite(Args);
 
   llvm::InitializeAllTargets();
 

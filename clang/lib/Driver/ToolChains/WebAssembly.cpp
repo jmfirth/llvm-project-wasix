@@ -205,6 +205,48 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
       CmdArgs.push_back("--table-base=3");
     if (Args.hasArg(options::OPT_rdynamic) && !IsShared)
       CmdArgs.push_back("--export-dynamic");
+    // The module shape the Firebox loader runs (firebox#B16 L10), each one
+    // MEASURED by its removal under `firebox run`. They precede the user's
+    // inputs, so a -Wl spelling of the same option still wins.
+    if (!IsRelocatable) {
+      // Every module's TLS and relocation entry points, kept through
+      // --gc-sections for the loader: without __wasm_init_tls a PIE's spawned
+      // threads start with a zeroed TLS block (`_Thread_local int t = 7` read
+      // 0 in a pthread). -if-defined: a module may have none of them.
+      for (const char *Name :
+           {"__tls_size", "__tls_align", "__tls_base", "__wasm_init_tls",
+            "__wasm_apply_tls_relocs", "__wasm_apply_data_relocs"})
+        CmdArgs.push_back(
+            Args.MakeArgString(Twine("--export-if-defined=") + Name));
+    }
+    if (IsPIE || IsStatic) {
+      // A main imports the process's one shared memory, which every module of
+      // the process shares (a PIE without it fails to load; a -static main
+      // that owns its memory faults when a second thread touches it), with the
+      // provider's maximum (wasm-ld's default maximum is the initial size, so
+      // a -static main's first pthread_create fails).
+      CmdArgs.push_back("--import-memory");
+      CmdArgs.push_back(ToolChain.getTriple().isArch64Bit()
+                            ? "--max-memory=8589934592"
+                            : "--max-memory=4294967296");
+      // libc's __main_void calls main through this export; without it a
+      // PIE's main is garbage-collected and the program is a no-op.
+      CmdArgs.push_back("--export-if-defined=__main_argc_argv");
+    }
+    if (IsPIE) {
+      // A Linux PIE's symbols are what the DSOs it loads bind to (ld.so
+      // resolves a library's undefined symbols against the executable
+      // first). wasm has no dynamic symbol table to fill selectively, so a
+      // PIE exports what it defines, which is what -rdynamic gives on Linux.
+      if (!Args.hasArg(options::OPT_rdynamic))
+        CmdArgs.push_back("--export-dynamic");
+    }
+    if (IsStatic) {
+      // A -static main owns its stack (a PIE's is the loader's: it imports
+      // __stack_pointer): Linux's default 8 MiB, not wasm-ld's 64 KiB.
+      CmdArgs.push_back("-z");
+      CmdArgs.push_back("stack-size=8388608");
+    }
   }
 
   // On `wasip2` the default linker is `wasm-component-ld` which wraps the
@@ -297,6 +339,18 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                                   : Args.MakeArgString(Path);
     }
     rewriteFireboxLinuxLibc(CmdArgs, LibcSpec, LibcName);
+    // What the loader supplies, as ld.so supplies its own symbols to every
+    // process: the __c_longjmp and __cpp_exception tags, which #NAT sizes to
+    // the main module's memory. The provider imports them too, and wasm-ld
+    // binds no tag through a shared library, so a PIE that uses setjmp or
+    // C++ EH would otherwise fail `undefined symbol: __c_longjmp`. The sysroot
+    // names them in a wasm-ld stub library, so only these are imported and
+    // any other undefined symbol still fails the link.
+    if (IsPIE && !Args.hasArg(options::OPT_nostdlib, options::OPT_nodefaultlibs)) {
+      std::string Stub = ToolChain.GetFilePath("firebox-loader.stub");
+      if (Stub != "firebox-loader.stub")
+        CmdArgs.push_back(Args.MakeArgString(Stub));
+    }
   }
 
   if (WantsPthread(ToolChain.getTriple(), Args))
@@ -604,6 +658,41 @@ void WebAssembly::addClangTargetOptions(const ArgList &DriverArgs,
       }
     }
   }
+
+  // Firebox Linux (firebox#B16 L10) has one exception model, as a Linux
+  // target has one ABI for unwinding: wasm exceptions in the standard (exnref)
+  // encoding, with setjmp/longjmp lowered onto them. Its libc and its C++
+  // runtime are built that way and its loader supplies the __c_longjmp and
+  // __cpp_exception tags, so the driver defaults it, as a Linux driver
+  // defaults DWARF unwinding: a program built with plain `clang` whose setjmp
+  // took any other lowering would abort at its first longjmp. Each default is
+  // added only where the command line has not already set it (a cl::opt given
+  // twice is an error), and -mno-exception-handling opts out.
+  if (getTriple().isFireboxLinux() &&
+      !DriverArgs.hasFlag(options::OPT_mno_exception_handing,
+                          options::OPT_mexception_handing, false)) {
+    auto Given = [&](StringRef Option) {
+      for (const Arg *A : DriverArgs.filtered(options::OPT_mllvm))
+        if (StringRef(A->getValue(0)).starts_with(Option))
+          return true;
+      return false;
+    };
+    BanIncompatibleOptionsForWasmEHSjLj("--target=" + getTriple().str());
+    EnableFeaturesForWasmEHSjLj();
+    if (!DriverArgs.getLastArg(options::OPT_fwasm_exceptions) &&
+        !Given("-wasm-enable-eh")) {
+      CC1Args.push_back("-mllvm");
+      CC1Args.push_back("-wasm-enable-eh");
+    }
+    if (!Given("-wasm-enable-sjlj")) {
+      CC1Args.push_back("-mllvm");
+      CC1Args.push_back("-wasm-enable-sjlj");
+    }
+    if (!Given("-wasm-use-legacy-eh")) {
+      CC1Args.push_back("-mllvm");
+      CC1Args.push_back("-wasm-use-legacy-eh=false");
+    }
+  }
 }
 
 ToolChain::RuntimeLibType WebAssembly::GetDefaultRuntimeLibType() const {
@@ -688,6 +777,12 @@ void WebAssembly::AddCXXStdlibLibArgs(const llvm::opt::ArgList &Args,
     if (Args.hasArg(options::OPT_fexperimental_library))
       CmdArgs.push_back("-lc++experimental");
     CmdArgs.push_back("-lc++abi");
+    // Firebox Linux unwinds C++ exceptions through LLVM's libunwind (its
+    // wasm EH entry points, _Unwind_RaiseException and the personality
+    // trampoline), as a Linux driver links it under --unwindlib=libunwind.
+    // The generic AddUnwindLibrary skips every wasm target (firebox#B16 L10).
+    if (getTriple().isFireboxLinux())
+      CmdArgs.push_back("-lunwind");
     break;
   case ToolChain::CST_Libstdcxx:
     CmdArgs.push_back("-lstdc++");

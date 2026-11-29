@@ -2263,8 +2263,14 @@ void Clang::AddLanaiTargetArgs(const ArgList &Args,
 
 void Clang::AddWebAssemblyTargetArgs(const ArgList &Args,
                                      ArgStringList &CmdArgs) const {
-  // Default to "hidden" visibility.
-  if (!Args.hasArg(options::OPT_fvisibility_EQ,
+  // Default to "hidden" visibility. Not on Firebox Linux (firebox#B16 L10),
+  // which links the way Linux does: a symbol has default visibility unless
+  // the source says otherwise, so `clang -shared -fPIC` exports what a Linux
+  // shared library exports (MEASURED: under the hidden default such a library
+  // exported only __wasm_call_ctors, and a PIE linking it failed `undefined
+  // symbol`).
+  if (!getToolChain().getTriple().isFireboxLinux() &&
+      !Args.hasArg(options::OPT_fvisibility_EQ,
                    options::OPT_fvisibility_ms_compat))
     CmdArgs.push_back("-fvisibility=hidden");
 }

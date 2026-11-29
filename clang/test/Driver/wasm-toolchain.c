@@ -355,7 +355,7 @@
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_PIE %s
 // FBX_PIE: "-cc1" {{.*}} "-pic-level" "2" "-pic-is-pie" {{.*}} "-target-feature" "+atomics" {{.*}} "-o" "[[temp:[^"]*]]"
-// FBX_PIE: wasm-ld{{.*}}" "-m" "wasm32" "-pie" "--experimental-pic" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox" "Scrt1.o" "[[temp]]" "--shared-memory" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/libc.musl-wasm32.so.1" "{{.*[/\\]}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
+// FBX_PIE: wasm-ld{{.*}}" "-m" "wasm32" "-pie" "--experimental-pic" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "--export-dynamic" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox" "Scrt1.o" "[[temp]]" "--shared-memory" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/libc.musl-wasm32.so.1" "{{.*[/\\]}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
 // FBX_PIE-NOT: "-lc"
 // FBX_PIE-NOT: "-lpthread"
 // FBX_PIE-NOT: --table-base
@@ -363,16 +363,18 @@
 // A non-PIE main fixes its table base past SIG_DFL/SIG_IGN/SIG_HOLD.
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -no-pie %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_NOPIE %s
-// FBX_NOPIE: wasm-ld{{.*}}" "-m" "wasm32" "--table-base=3" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "crt1.o" "{{[^"]*}}" "--shared-memory" "{{[^"]*}}/libc.musl-wasm32.so.1"
+// FBX_NOPIE: wasm-ld{{.*}}" "-m" "wasm32" "--table-base=3" {{.*}} "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "crt1.o" "{{[^"]*}}" "--shared-memory" "{{[^"]*}}/libc.musl-wasm32.so.1"
 // FBX_NOPIE-NOT: "-pie"
 
 // A shared object links no start file and names the provider once.
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -shared %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_SHARED %s
-// FBX_SHARED: wasm-ld{{.*}}" "-m" "wasm32" "--experimental-pic" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "-shared" "{{[^"]*}}" "--shared-memory" "{{[^"]*}}/libc.musl-wasm32.so.1" "{{.*}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
+// FBX_SHARED: wasm-ld{{.*}}" "-m" "wasm32" "--experimental-pic" "--export-if-defined=__tls_size" "--export-if-defined=__tls_align" "--export-if-defined=__tls_base" "--export-if-defined=__wasm_init_tls" "--export-if-defined=__wasm_apply_tls_relocs" "--export-if-defined=__wasm_apply_data_relocs" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "-shared" "{{[^"]*}}" "--shared-memory" "{{[^"]*}}/libc.musl-wasm32.so.1" "{{.*}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
 // FBX_SHARED-NOT: crt1
 // FBX_SHARED-NOT: --table-base
 // FBX_SHARED-NOT: --entry
+// FBX_SHARED-NOT: --import-memory
+// FBX_SHARED-NOT: --export-dynamic
 
 // A user -lc, however it reaches the linker, becomes the provider, and the
 // provider is named once whatever spelling already names it.
@@ -402,11 +404,13 @@
 // RUN: touch %t/lib/wasm32-linux-muslfirebox/static/crt1.o
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -static %s -lc 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_STATIC %s
-// FBX_STATIC: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/static" "-L[[SYSROOT]]/lib/wasm32-linux-muslfirebox" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/crt1.o" {{.*}} "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/libc.a"
+// FBX_STATIC: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "-z" "stack-size=8388608" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/static" "-L[[SYSROOT]]/lib/wasm32-linux-muslfirebox" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/crt1.o" {{.*}} "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/libc.a"
 // FBX_STATIC-NOT: libc.musl
 // FBX_STATIC-NOT: "-lc"
 // FBX_STATIC-NOT: libc.a"
 // FBX_STATIC-NOT: "-pie"
+// FBX_STATIC-NOT: --export-dynamic
+// FBX_STATIC-NOT: firebox-loader.stub
 
 // With no provider in the sysroot, wasm-ld is asked to search for the same
 // qualified name, never for a bare libc.
@@ -418,7 +422,7 @@
 // wasm64 names its own provider.
 // RUN: %clang -### --target=wasm64-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_PIE64 %s
-// FBX_PIE64: wasm-ld{{.*}}" "-m" "wasm64" "-pie" "--experimental-pic" {{.*}} "{{[^"]*}}/lib/wasm64-linux-muslfirebox/libc.musl-wasm64.so.1"
+// FBX_PIE64: wasm-ld{{.*}}" "-m" "wasm64" "-pie" "--experimental-pic" {{.*}} "--max-memory=8589934592" {{.*}} "{{[^"]*}}/lib/wasm64-linux-muslfirebox/libc.musl-wasm64.so.1"
 // FBX_PIE64-NOT: libc.musl-wasm32
 
 // Firebox Linux takes the WebAssembly toolchain's EH and SjLj path, so
@@ -434,3 +438,39 @@
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox -mllvm -wasm-enable-sjlj -c %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_SJLJ %s
 // FBX_SJLJ: "-cc1" {{.*}} "-target-feature" "+exception-handling" {{.*}} "-exception-model=wasm"
+
+// firebox#B16 L10: the exception model is the platform's, so plain clang
+// gets wasm EH (exnref) with SjLj lowered onto it, each default only where the
+// command line has not set it (a cl::opt given twice is an error), and
+// -mno-exception-handling opts out.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_EHDEF %s
+// RUN: %clang -### --target=wasm64-unknown-linux-muslfirebox -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_EHDEF %s
+// FBX_EHDEF: "-cc1" {{.*}} "-target-feature" "+exception-handling" {{.*}} "-exception-model=wasm" "-mllvm" "-wasm-enable-eh" "-mllvm" "-wasm-enable-sjlj" "-mllvm" "-wasm-use-legacy-eh=false"
+// FBX_EHDEF-NOT: "-fvisibility=hidden"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox -fwasm-exceptions -mllvm -wasm-enable-sjlj=false -mllvm -wasm-use-legacy-eh=true -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_EHUSER %s
+// FBX_EHUSER-COUNT-1: "-wasm-enable-eh"
+// FBX_EHUSER-NOT: "-wasm-enable-sjlj"{{$| }}
+// FBX_EHUSER-NOT: "-wasm-use-legacy-eh=false"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox -mno-exception-handling -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_EHOFF %s
+// FBX_EHOFF-NOT: "-exception-model=wasm"
+// FBX_EHOFF-NOT: -wasm-enable-sjlj
+// The legacy triples keep wasm's hidden default.
+// RUN: %clang -### --target=wasm32-wasip1 -c %s 2>&1 | FileCheck -check-prefix=WASI_VIS %s
+// WASI_VIS: "-fvisibility=hidden"
+
+// A PIE imports the loader's tags through the sysroot's stub library, when
+// the sysroot has one; C++ links libunwind after libc++abi.
+// RUN: touch %t/lib/wasm32-linux-muslfirebox/firebox-loader.stub
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_STUB %s
+// FBX_STUB: wasm-ld{{.*}}" "Scrt1.o" "{{[^"]*}}" "[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/firebox-loader.stub" "--shared-memory"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -shared %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_NOSTUB %s
+// FBX_NOSTUB-NOT: firebox-loader.stub
+// RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_CXX %s
+// FBX_CXX: wasm-ld{{.*}}" "-lc++" "-lc++abi" "-lunwind"

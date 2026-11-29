@@ -205,6 +205,15 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
       CmdArgs.push_back("--table-base=3");
     if (Args.hasArg(options::OPT_rdynamic) && !IsShared)
       CmdArgs.push_back("--export-dynamic");
+    // A Linux DSO's undefined symbols are the loader's to resolve: ld.so
+    // binds them against the executable and the DSOs loaded before it, which
+    // is how every Python, Perl and Node extension finds its host's API.
+    // `-z defs` / `--no-undefined` is the opt-in to refuse them at link time;
+    // this precedes the user's inputs, so that -Wl spelling still wins
+    // (wasm-ld: the last of --unresolved-symbols, --no-undefined and
+    // -z defs/undefs wins, as in ELF lld). firebox#E2H.
+    if (IsShared)
+      CmdArgs.push_back("--unresolved-symbols=import-dynamic");
     // The module shape the Firebox loader runs (firebox#B16 L10), each one
     // MEASURED by its removal under `firebox run`. They precede the user's
     // inputs, so a -Wl spelling of the same option still wins.
@@ -826,6 +835,22 @@ void WebAssembly::addLibCxxIncludePaths(
   const std::string MultiarchTriple =
       getMultiarchTriple(D, getTriple(), SysRoot);
   bool IsKnownOs = (getTriple().getOS() != llvm::Triple::UnknownOS);
+
+  // Firebox Linux's libc++ is the family's own, installed only under its
+  // multiarch directory: <sysroot>/include/<multiarch>/c++/v1 (firebox#2T7).
+  // The generic <sysroot>/include/c++ belongs to another family in-guest
+  // (--sysroot=/usr, where /usr/include/c++/v1 is the legacy family's
+  // libc++), so it is neither probed for the version nor searched: a header
+  // the linux libc++ lacks must fail to be found, not resolve to the legacy
+  // family's. The C headers' generic /usr/include is still searched
+  // (AddClangSystemIncludeArgs), because the Linux uapi lives there.
+  if (getTriple().isFireboxLinux()) {
+    std::string TargetLib = LibPath + "/" + MultiarchTriple;
+    std::string Version = detectLibcxxVersion(TargetLib);
+    if (!Version.empty())
+      addSystemInclude(DriverArgs, CC1Args, TargetLib + "/c++/" + Version);
+    return;
+  }
 
   std::string Version = detectLibcxxVersion(LibPath);
   if (Version.empty())

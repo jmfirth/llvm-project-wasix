@@ -369,7 +369,7 @@
 // A shared object links no start file and names the provider once.
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -shared %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_SHARED %s
-// FBX_SHARED: wasm-ld{{.*}}" "-m" "wasm32" "--experimental-pic" "--export-if-defined=__tls_size" "--export-if-defined=__tls_align" "--export-if-defined=__tls_base" "--export-if-defined=__wasm_init_tls" "--export-if-defined=__wasm_apply_tls_relocs" "--export-if-defined=__wasm_apply_data_relocs" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "-shared" "{{[^"]*}}" "--shared-memory" "{{[^"]*}}/libc.musl-wasm32.so.1" "{{.*}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
+// FBX_SHARED: wasm-ld{{.*}}" "-m" "wasm32" "--experimental-pic" "--unresolved-symbols=import-dynamic" "--export-if-defined=__tls_size" "--export-if-defined=__tls_align" "--export-if-defined=__tls_base" "--export-if-defined=__wasm_init_tls" "--export-if-defined=__wasm_apply_tls_relocs" "--export-if-defined=__wasm_apply_data_relocs" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "-shared" "{{[^"]*}}" "--shared-memory" "{{[^"]*}}/libc.musl-wasm32.so.1" "{{.*}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
 // FBX_SHARED-NOT: crt1
 // FBX_SHARED-NOT: --table-base
 // FBX_SHARED-NOT: --entry
@@ -492,3 +492,51 @@
 // RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_CXX %s
 // FBX_CXX: wasm-ld{{.*}}" "-lc++" "-lc++abi" "-lunwind"
+
+// firebox#E2H: as `gcc -shared` leaves them to ld.so, a shared object's
+// undefined symbols are imports the loader binds (against the executable, for
+// a Python/Perl/Node extension). The default precedes every user argument, so
+// Linux's opt-in to refuse them, -z defs or --no-undefined, still wins: wasm-ld
+// takes the last of them. Executables keep report-all.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -shared %s -Wl,-z,defs 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_SHARED_UNDEF %s
+// FBX_SHARED_UNDEF: wasm-ld{{.*}}" "--unresolved-symbols=import-dynamic" {{.*}} "-shared" {{.*}} "-z" "defs"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_MAIN_UNDEF %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -static %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_MAIN_UNDEF %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -r %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_MAIN_UNDEF %s
+// FBX_MAIN_UNDEF: wasm-ld
+// FBX_MAIN_UNDEF-NOT: --unresolved-symbols
+// RUN: %clang -### --target=wasm32-wasip1 --sysroot=%t -shared %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=LEGACY_SHARED_UNDEF %s
+// LEGACY_SHARED_UNDEF: wasm-ld
+// LEGACY_SHARED_UNDEF-NOT: --unresolved-symbols
+
+// firebox#2T7: the linux libc++ lives only under the multiarch directory, and
+// the generic <sysroot>/include/c++ (in-guest, /usr/include/c++/v1: the legacy
+// family's libc++) is neither probed for the version nor searched.
+// RUN: rm -rf %t.cxx && mkdir -p %t.cxx/include/wasm32-linux-muslfirebox/c++/v1 %t.cxx/include/c++/v1
+// RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t.cxx -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_CXX_INC %s
+// FBX_CXX_INC: "-internal-isystem" "[[SYSROOT:[^"]+]]/include/wasm32-linux-muslfirebox/c++/v1"
+// FBX_CXX_INC-NOT: "[[SYSROOT]]/include/c++/v1"
+// FBX_CXX_INC: "-internal-isystem" "[[SYSROOT]]/include/wasm32-linux-muslfirebox"
+// FBX_CXX_INC-NOT: "[[SYSROOT]]/include/c++/v1"
+// With only the multiarch copy (no generic dir at all) it is still found.
+// RUN: rm -rf %t.cxx/include/c++
+// RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t.cxx -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_CXX_INC %s
+// With only a generic libc++, the linux family finds none.
+// RUN: rm -rf %t.cxx && mkdir -p %t.cxx/include/c++/v1
+// RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t.cxx -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_CXX_NOINC %s
+// FBX_CXX_NOINC: "-cc1"
+// FBX_CXX_NOINC-NOT: c++/v1
+// The legacy family's search is unchanged: target dir, then the generic one.
+// RUN: rm -rf %t.cxx && mkdir -p %t.cxx/include/wasm32-wasip1/c++/v1 %t.cxx/include/c++/v1
+// RUN: %clangxx -### --target=wasm32-wasip1 --sysroot=%t.cxx -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=LEGACY_CXX_INC %s
+// LEGACY_CXX_INC: "-internal-isystem" "[[SYSROOT:[^"]+]]/include/wasm32-wasip1/c++/v1"
+// LEGACY_CXX_INC: "-internal-isystem" "[[SYSROOT]]/include/c++/v1"

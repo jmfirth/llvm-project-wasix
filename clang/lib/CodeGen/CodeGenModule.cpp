@@ -7849,6 +7849,50 @@ void CodeGenModule::EmitMainVoidAlias() {
       auto *GA = llvm::GlobalAlias::create("__main_void", F);
       GA->setVisibility(llvm::GlobalValue::HiddenVisibility);
     }
+    // Firebox Linux (firebox#68Y) accepts Linux's third main form,
+    // `int main(int argc, char **argv, char **envp)`, where envp is the
+    // environment, environ. Its libc calls a program's arguments-taking main
+    // as __main_argc_argv(argc, argv), the name the two-parameter form is
+    // mangled to (Mangle.cpp); a three-parameter main keeps the name `main`,
+    // so it gets a __main_argc_argv of its own that supplies the third
+    // argument. Without it the program linked, then failed at load with
+    // `undefined symbol: __main_argc_argv` (the libc provider's start path
+    // imports it); with it, a missing or mistyped main fails the link.
+    // environ is read at entry: on Linux envp and environ are one array then,
+    // and envp does not follow a later setenv, as here.
+    if (getTriple().isFireboxLinux() && !F->isDeclaration() &&
+        F->arg_size() == 3 && !F->isVarArg() &&
+        F->getArg(1)->getType()->isPointerTy() &&
+        F->getArg(2)->getType()->isPointerTy() &&
+        F->getReturnType()->isIntegerTy(
+            Context.getTargetInfo().getIntWidth()) &&
+        !getModule().getNamedValue("__main_argc_argv")) {
+      llvm::Type *PtrTy = F->getArg(2)->getType();
+      auto *Ty = llvm::FunctionType::get(
+          F->getReturnType(),
+          {F->getArg(0)->getType(), F->getArg(1)->getType()}, false);
+      auto *Thunk = llvm::Function::Create(
+          Ty, llvm::GlobalValue::ExternalLinkage, "__main_argc_argv",
+          &getModule());
+      Thunk->setAttributes(llvm::AttributeList::get(
+          getLLVMContext(), llvm::AttributeList::FunctionIndex,
+          F->getAttributes().getFnAttrs()));
+      // A declaration the program already made (`extern char **environ;`)
+      // is reused, so the name is not uniqued away from libc's.
+      llvm::Constant *Environ = getModule().getNamedValue("environ");
+      if (!Environ)
+        Environ = new llvm::GlobalVariable(
+            getModule(), PtrTy, /*isConstant=*/false,
+            llvm::GlobalValue::ExternalLinkage, nullptr, "environ");
+      llvm::IRBuilder<> B(
+          llvm::BasicBlock::Create(getLLVMContext(), "entry", Thunk));
+      llvm::Value *Envp = B.CreateAlignedLoad(
+          PtrTy, Environ,
+          getDataLayout().getABITypeAlign(PtrTy), "envp");
+      llvm::CallInst *Call =
+          B.CreateCall(F, {Thunk->getArg(0), Thunk->getArg(1), Envp});
+      B.CreateRet(Call);
+    }
   }
 }
 

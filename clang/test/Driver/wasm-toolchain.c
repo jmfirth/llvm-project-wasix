@@ -492,3 +492,41 @@
 // RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_CXX %s
 // FBX_CXX: wasm-ld{{.*}}" "-lc++" "-lc++abi" "-lunwind"
+
+// Every module is linked with the fork transform (firebox#TZZ): after the link,
+// fbx-transform runs Asyncify and optimizes once, so the driver's own wasm-opt
+// does not run. A -static main also exports the globals the runtime reads to
+// capture its stack; a PIE's and a DSO's are the loader's.
+// RUN: mkdir -p %t/bin && touch %t/bin/fbx-transform && chmod +x %t/bin/fbx-transform
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -O2 %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_PIE %s
+// FBX_FORK_PIE: wasm-ld{{.*}}" "-pie" {{.*}} "-o" "a.out" "--keep-section=target_features"
+// FBX_FORK_PIE-NEXT: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "-g" "-o" "a.out"
+// FBX_FORK_PIE-NOT: wasm-opt
+// FBX_FORK_PIE-NOT: __stack_pointer
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -static %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_STATIC %s
+// FBX_FORK_STATIC: wasm-ld{{.*}}" "-static" {{.*}} "-o" "a.out" "--export-if-defined=__stack_pointer" "--export-if-defined=__stack_low" "--export-if-defined=__stack_high" "--export-if-defined=__data_end" "--export-if-defined=__heap_base" "--export-if-defined=__heap_end" "--keep-section=target_features"
+// FBX_FORK_STATIC-NEXT: fbx-transform" "a.out" "--asyncify"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -shared -s %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_SHARED %s
+// FBX_FORK_SHARED: wasm-ld{{.*}}" "--strip-all" {{.*}} "-shared" {{.*}} "-o" "a.out" "--keep-section=target_features"
+// FBX_FORK_SHARED-NEXT: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "--strip-target-features" "-o" "a.out"
+// RUN: %clang -### --target=wasm64-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_64 %s
+// FBX_FORK_64: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "--enable-memory64" "-g" "-o" "a.out"
+// -r makes no module, and a run that only asks wasm-ld its version writes none.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -r %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_NONE %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -Wl,--version %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_NONE %s
+// FBX_FORK_NONE: wasm-ld
+// FBX_FORK_NONE-NOT: fbx-transform
+// FBX_FORK_NONE-NOT: --keep-section=target_features
+// The legacy family is not transformed by the driver (its cc wrapper does it).
+// RUN: %clang -### --target=wasm32-wasip1-threads --sysroot=%t -B%t/bin %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_NONE %s
+// Without the tool, a link fails rather than make a program that cannot fork.
+// RUN: not %clang --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/nobin %s -o %t/out 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_MISSING %s
+// FBX_FORK_MISSING: error: fbx-transform not found: every Firebox Linux module is linked with the fork transform

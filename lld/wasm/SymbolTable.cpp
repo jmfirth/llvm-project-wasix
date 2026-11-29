@@ -78,7 +78,7 @@ void SymbolTable::addFile(InputFile *file, StringRef symName) {
 // using LLVM functions and replaces bitcode symbols with the results.
 // Because all bitcode files that the program consists of are passed
 // to the compiler at once, it can do whole-program optimization.
-void SymbolTable::compileBitcodeFiles() {
+std::vector<ObjFile *> SymbolTable::compileBitcodeFiles() {
   // Prevent further LTO objects being included
   BitcodeFile::doneLTO = true;
 
@@ -87,11 +87,14 @@ void SymbolTable::compileBitcodeFiles() {
   for (BitcodeFile *f : ctx.bitcodeFiles)
     lto->add(*f);
 
+  std::vector<ObjFile *> outputs;
   for (auto &file : lto->compile()) {
     auto *obj = cast<ObjFile>(file);
     obj->parse(true);
     ctx.objectFiles.push_back(obj);
+    outputs.push_back(obj);
   }
+  return outputs;
 }
 
 Symbol *SymbolTable::find(StringRef name) {

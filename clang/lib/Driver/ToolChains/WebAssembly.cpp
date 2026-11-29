@@ -170,11 +170,13 @@ static void rewriteFireboxLinuxLibc(ArgStringList &CmdArgs, const char *LibcSpec
 // (every user's build) the driver adds nothing to a link. With them set,
 // wasm-ld's hidden --firebox-link-record writes what the link loaded and how
 // it resolved each name, and this job, run after the link and after wasm-opt,
-// files it as a `firebox-link-record 1` record under
+// files it as a `firebox-link-record 2` record under
 // <dir>/<sha256 of the final module>/, the bytes the package ships unless a
 // later recipe step rewrites them (scripts/libc-abi-manifest.py
 // `read_link_record` has the grammar). The flags a user may pass themselves
-// (--trace, --why-extract, -Map) are left alone, and none is added.
+// (--trace, --why-extract, -Map) are left alone, and none is added. A
+// relocatable (`-r`) link is recorded too, keyed by the object it writes: a
+// later link that loads that object is judged on what it copied (review r2).
 //
 // On a Firebox Linux link the job also refuses an archive member taken from a
 // legacy-family directory (firebox#B16 P1-4): a linux module must not hold a
@@ -276,7 +278,7 @@ public:
     std::string Sha = llvm::toHex(
         llvm::SHA256::hash(llvm::arrayRefFromStringRef((*ModuleBuf)->getBuffer())),
         /*LowerCase=*/true);
-    std::string Head = "firebox-link-record 1\noutput " + Sha + "\npackage " +
+    std::string Head = "firebox-link-record 2\noutput " + Sha + "\npackage " +
                        Package + "\n";
     std::string Record = Head + BodyText.str();
     std::string End = llvm::toHex(
@@ -506,12 +508,13 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   }
 
   // firebox#B16 R: a recipe build's link record (see FireboxLinkRecordCommand).
-  // Only wasm-ld has the flag, and a relocatable link ships no module.
+  // Only wasm-ld has the flag. A relocatable link ships no module but may copy
+  // libc members into a package object, so it is recorded as well.
   std::optional<std::string> RecordDir =
       llvm::sys::Process::GetEnv(FireboxLinkRecordDirEnv);
   const char *RecordBody = nullptr;
   std::string RecordPackage;
-  if (RecordDir && !RecordDir->empty() && !IsRelocatable &&
+  if (RecordDir && !RecordDir->empty() &&
       llvm::sys::path::stem(Linker).ends_with_insensitive("wasm-ld")) {
     const Driver &D = ToolChain.getDriver();
     RecordPackage =

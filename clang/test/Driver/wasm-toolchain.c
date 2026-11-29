@@ -460,11 +460,13 @@
 // FBX_REC_WASI: wasm-ld{{.*}}" "--firebox-link-record=[[BODY:[^"]*\.body]]"
 // FBX_REC_WASI: "firebox-link-record" "[[BODY]]" "a.out"
 
-// A relocatable link ships no module, so it is not recorded; a recipe that
-// sets the directory without a package is refused.
+// A relocatable link is recorded too (it may copy libc members into a package
+// object); a recipe that sets the directory without a package is refused.
 // RUN: env FIREBOX_LINK_RECORD_DIR=%t.rec FIREBOX_LINK_RECORD_PACKAGE=probe \
-// RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox -r %s 2>&1 \
-// RUN:   | FileCheck -check-prefix=FBX_REC_OFF %s
+// RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox -r %s -o %t.part.o 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_REC_R %s
+// FBX_REC_R: wasm-ld{{.*}}" "-r"{{.*}}"--firebox-link-record=[[BODY:[^"]*\.body]]"
+// FBX_REC_R: "firebox-link-record" "[[BODY]]" "{{.*}}.part.o"
 // RUN: env -u FIREBOX_LINK_RECORD_PACKAGE FIREBOX_LINK_RECORD_DIR=%t.rec \
 // RUN:   not %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_REC_NOPKG %s

@@ -305,7 +305,7 @@ std::vector<std::pair<MemoryBufferRef, uint64_t>> static getArchiveMembers(
 
 // FIREBOX PATCH (firebox#B16 R): the link-input recorder's linker half.
 // `--firebox-link-record=<file>` writes, after a successful link, the body of
-// a `firebox-link-record 1` record (the clang driver adds the header, keys it
+// a `firebox-link-record 2` record (the clang driver adds the header, keys it
 // by the module's final bytes and files it; scripts/libc-abi-manifest.py
 // `read_link_record` has the grammar and the planner that reads it). The
 // planner predicts whether a fresh link against a changed libc would differ
@@ -317,7 +317,11 @@ std::vector<std::pair<MemoryBufferRef, uint64_t>> static getArchiveMembers(
 // these: a recorder outside it would re-implement symbol resolution.
 //   input <sha256> <file>     each object the link LOADED (what --trace
 //                             prints: loose objects, extracted and
-//                             --whole-archive members, bitcode), by its bytes
+//                             --whole-archive members, bitcode, and members
+//                             LTO's output extracted), by its bytes
+//   defines <sha256> <symbol> each non-local name a loaded input defines; a
+//                             package object (a `-r` partial link's output
+//                             especially) may hold copies of libc members
 //   archive <sha256> <path>   each archive on the line, in line order
 //   whole-archive <sha256> <path>  one under --whole-archive (every member
 //                             loads, so any change to its members moves it)
@@ -339,6 +343,16 @@ struct LinkRecordState {
   std::string path;
   std::vector<std::string> files; // "<kind> <sha> <path>" in line order
   std::set<std::string> roots;
+  // review r2 (F2): BitcodeCompiler::add moves each BitcodeFile's
+  // lto::InputFile away, so what the record needs of bitcode is taken first
+  struct Bitcode {
+    std::string sha, name;
+    std::vector<std::string> undefined, defined;
+  };
+  std::map<const InputFile *, Bitcode> bitcode;
+  // review r2 (F3): LTO's output objects, which no input names; every other
+  // object in ctx.objectFiles was loaded, members LTO's output extracted too
+  std::set<const InputFile *> ltoOutputs;
 };
 } // namespace
 static LinkRecordState linkRecord;
@@ -347,7 +361,7 @@ static std::string linkRecordDigest(StringRef bytes) {
   return toHex(SHA256::hash(arrayRefFromStringRef(bytes)), /*LowerCase=*/true);
 }
 
-static void writeLinkRecordBody(size_t loadedObjects) {
+static void writeLinkRecordBody() {
   std::map<const InputFile *, std::string> digest;
   auto digestOf = [&](const InputFile *f) -> const std::string & {
     auto it = digest.find(f);
@@ -359,8 +373,8 @@ static void writeLinkRecordBody(size_t loadedObjects) {
       sha = linkRecordDigest(o->getWasmObj()->getMemoryBufferRef().getBuffer());
     else if (auto *so = dyn_cast<SharedFile>(f))
       sha = linkRecordDigest(so->getWasmObj()->getMemoryBufferRef().getBuffer());
-    else if (auto *b = dyn_cast<BitcodeFile>(f))
-      sha = linkRecordDigest(b->obj->getFileBuffer().getBuffer());
+    else if (linkRecord.bitcode.count(f))
+      sha = linkRecord.bitcode.at(f).sha;
     else if (auto mb = MemoryBuffer::getFile(f->getName()))
       sha = linkRecordDigest((*mb)->getBuffer());
     else
@@ -368,19 +382,33 @@ static void writeLinkRecordBody(size_t loadedObjects) {
     return digest.emplace(f, sha).first->second;
   };
   std::set<const InputFile *> loaded;
+  std::set<std::string> defines;
   std::string out;
   raw_string_ostream os(out);
-  // Objects the link loaded, in load order; past `loadedObjects` are LTO's
-  // outputs, which no input names.
-  for (size_t i = 0; i < ctx.objectFiles.size() && i < loadedObjects; ++i) {
-    loaded.insert(ctx.objectFiles[i]);
-    os << "input " << digestOf(ctx.objectFiles[i]) << ' '
-       << toString(ctx.objectFiles[i]) << '\n';
+  // Objects the link loaded, in load order, but LTO's outputs
+  for (ObjFile *f : ctx.objectFiles) {
+    if (linkRecord.ltoOutputs.count(f))
+      continue;
+    loaded.insert(f);
+    const std::string &sha = digestOf(f);
+    os << "input " << sha << ' ' << toString(f) << '\n';
+    const WasmObjectFile *obj = f->getWasmObj();
+    for (const SymbolRef &sym : obj->symbols()) {
+      const WasmSymbol &ws = obj->getWasmSymbol(sym.getRawDataRefImpl());
+      if (ws.isDefined() && !ws.isBindingLocal() &&
+          ws.Info.Kind != llvm::wasm::WASM_SYMBOL_TYPE_SECTION)
+        defines.insert(sha + ' ' + std::string(ws.Info.Name));
+    }
   }
   for (BitcodeFile *f : ctx.bitcodeFiles) {
     loaded.insert(f);
     os << "input " << digestOf(f) << ' ' << toString(f) << '\n';
+    if (auto it = linkRecord.bitcode.find(f); it != linkRecord.bitcode.end())
+      for (const std::string &name : it->second.defined)
+        defines.insert(it->second.sha + ' ' + name);
   }
+  for (const std::string &line : defines)
+    os << "defines " << line << '\n';
   for (const std::string &line : linkRecord.files)
     os << line << '\n';
   for (SharedFile *f : ctx.sharedFiles)
@@ -397,10 +425,8 @@ static void writeLinkRecordBody(size_t loadedObjects) {
         names.insert(std::string(ws.Info.Name));
     }
   }
-  for (BitcodeFile *f : ctx.bitcodeFiles)
-    for (const lto::InputFile::Symbol &sym : f->obj->symbols())
-      if (sym.isUndefined())
-        names.insert(std::string(sym.getName()));
+  for (auto &[f, b] : linkRecord.bitcode)
+    names.insert(b.undefined.begin(), b.undefined.end());
   for (StubFile *f : ctx.stubFiles)
     for (auto &[name, deps] : f->symbolDependencies)
       for (StringRef dep : deps)
@@ -1596,8 +1622,20 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Do link-time optimization if given files are LLVM bitcode files.
   // This compiles bitcode files into real object files.
-  const size_t loadedObjects = ctx.objectFiles.size(); // firebox#B16 R
-  symtab->compileBitcodeFiles();
+  if (linkRecord.on) { // FIREBOX PATCH (firebox#B16 R review r2, F2)
+    for (BitcodeFile *f : ctx.bitcodeFiles) {
+      LinkRecordState::Bitcode &b = linkRecord.bitcode[f];
+      b.sha = linkRecordDigest(f->obj->getFileBuffer().getBuffer());
+      for (const lto::InputFile::Symbol &sym : f->obj->symbols()) {
+        if (sym.isUndefined())
+          b.undefined.push_back(std::string(sym.getName()));
+        else if (sym.isGlobal())
+          b.defined.push_back(std::string(sym.getName()));
+      }
+    }
+  }
+  std::vector<ObjFile *> ltoOutputs = symtab->compileBitcodeFiles();
+  linkRecord.ltoOutputs.insert(ltoOutputs.begin(), ltoOutputs.end());
   if (errorCount())
     return;
 
@@ -1665,7 +1703,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // FIREBOX PATCH (firebox#B16 R): only a link that succeeded is recorded.
   if (linkRecord.on && !errorCount())
-    writeLinkRecordBody(loadedObjects);
+    writeLinkRecordBody();
 }
 
 } // namespace lld::wasm

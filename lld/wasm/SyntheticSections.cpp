@@ -75,15 +75,31 @@ void DylinkSection::writeBody() {
   // FIREBOX PATCH (firebox#4AK): a library linked under --as-needed that
   // nothing referenced is not recorded (SharedFile::isNeeded). Without
   // --as-needed every input is needed, so this is upstream's list unchanged.
-  SmallVector<SharedFile *, 0> needed;
+  SmallVector<StringRef, 0> needed;
   for (auto *so : ctx.sharedFiles)
     if (so->isNeeded)
-      needed.push_back(so);
+      needed.push_back(so->neededName()); // FIREBOX PATCH (firebox#CTX)
+  // FIREBOX PATCH (firebox#H3V): a module's NEEDED on the Linux family's
+  // libc provider is what makes it a linux-family module to the Firebox
+  // loader (#B16 L4c), as an ELF object's class and machine make it one
+  // platform's: a linux process refuses a module whose libc imports name no
+  // provider. The driver links the provider itself; a bare GNU-dialect
+  // `ld -shared` (perl's XS links) is given none, so the dialect records it,
+  // as an ELF ld stamps its emulation's machine without being asked. The
+  // loader resolves the module's libc imports against it, as ld.so does for
+  // a library linked without -lc.
+  if (ctx.arg.gnuDialect && ctx.arg.shared) {
+    StringRef provider =
+        ctx.arg.is64.value_or(false) ? "libc.musl-wasm64.so.1"
+                                     : "libc.musl-wasm32.so.1";
+    if (!llvm::is_contained(needed, provider))
+      needed.push_back(provider);
+  }
   if (needed.size()) {
     SubSection sub(WASM_DYLINK_NEEDED);
     writeUleb128(sub.os, needed.size(), "Needed");
-    for (auto *so : needed)
-      writeStr(sub.os, so->neededName(), "so name"); // FIREBOX PATCH (firebox#CTX)
+    for (StringRef name : needed)
+      writeStr(sub.os, name, "so name");
     sub.writeTo(os);
   }
 

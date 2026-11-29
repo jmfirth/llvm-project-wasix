@@ -2,7 +2,9 @@
 # a bare `ld -shared` (no compiler driver) links what `cc -shared` links: the
 # loader resolves undefined symbols (-z defs refuses them), the module imports
 # the process's shared memory, dynamic linking warns of nothing, and the
-# loader's TLS and relocation entry points are exported.
+# loader's TLS and relocation entry points are exported. It records NEEDED on
+# the family's libc provider, which is what makes it a linux-family module to
+# the loader (the driver links the provider itself; a bare `ld` is given none).
 
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: ln -sf wasm-ld %t/wasm32-unknown-linux-muslfirebox-ld
@@ -10,6 +12,9 @@
 # RUN: %t/wasm32-unknown-linux-muslfirebox-ld -shared %t/a.o -o %t/a.so 2>&1 | count 0
 # RUN: obj2yaml %t/a.so | FileCheck %s
 
+# CHECK:      Name:            dylink.0
+# CHECK:      Needed:
+# CHECK-NEXT:   - libc.musl-wasm32.so.1
 # CHECK:        Field:           memory
 # CHECK-NEXT:   Kind:            MEMORY
 # CHECK-NEXT:   Memory:
@@ -34,9 +39,15 @@
 # RUN:   | FileCheck %s --check-prefix=NOATOMICS
 # NOATOMICS: error: 'atomics' feature must be used in order to use shared memory
 
-## Plain wasm-ld is unchanged: -shared still reports the undefined symbol.
+## Plain wasm-ld is unchanged: -shared still reports the undefined symbol,
+## and records no NEEDED it was not given.
 # RUN: not wasm-ld -shared --experimental-pic %t/a.o -o %t/c.so 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=DEFS
+# RUN: wasm-ld -shared --experimental-pic --shared-memory --unresolved-symbols=import-dynamic %t/a.o -o %t/e.so
+# RUN: obj2yaml %t/e.so | FileCheck %s --check-prefix=PLAIN
+# PLAIN:     Name:            dylink.0
+# PLAIN:     Needed: []
+# PLAIN:   - Type:            TYPE
 
 .functype host_api (i32) -> (i32)
 

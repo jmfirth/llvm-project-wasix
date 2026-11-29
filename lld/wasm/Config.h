@@ -146,6 +146,10 @@ struct Config {
   };
   llvm::SmallVector<VersionDefinition, 0> versionDefinitions;
   bool undefinedVersion;
+  // FIREBOX PATCH (firebox#B43, #H3V): invoked as the Firebox Linux family's
+  // GNU-compatible linker (<arch>-unknown-linux-muslfirebox-ld, or ld/ld.lld
+  // on a wasm host).
+  bool gnuDialect = false;
 };
 
 // The Ctx object hold all other (non-configuration) global state.

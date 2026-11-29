@@ -35,6 +35,7 @@
 #include "llvm/Support/TarWriter.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/TargetParser/Host.h"
+#include "llvm/TargetParser/Triple.h"
 #include <optional>
 
 #define DEBUG_TYPE "lld"
@@ -504,7 +505,14 @@ static UnresolvedPolicy getUnresolvedSymbolPolicy(opt::InputArgList &args) {
   // setting and the last one on the command line wins, so a Linux build's
   // `-Wl,-z,defs` overrides a compiler driver's -shared default of
   // import-dynamic, which the driver places before the user's arguments.
-  UnresolvedPolicy policy = errorOrWarn;
+  //
+  // FIREBOX PATCH (firebox#H3V): in the family's GNU dialect, -shared leaves
+  // undefined symbols to the loader by default, as GNU ld and ELF lld do
+  // (only -z defs / --no-undefined refuse them), so a bare `ld -shared`
+  // links what `cc -shared` links.
+  UnresolvedPolicy policy = ctx.arg.gnuDialect && args.hasArg(OPT_shared)
+                                ? UnresolvedPolicy::ImportDynamic
+                                : errorOrWarn;
   for (opt::Arg *arg : args) {
     switch (arg->getOption().getID()) {
     case OPT_unresolved_symbols: {
@@ -812,6 +820,14 @@ static void readConfigs(opt::InputArgList &args) {
   ctx.arg.disableVerify = args.hasArg(OPT_disable_verify);
   ctx.arg.emitRelocs = args.hasArg(OPT_emit_relocs);
   ctx.arg.experimentalPic = args.hasArg(OPT_experimental_pic);
+  // FIREBOX PATCH (firebox#H3V): dynamic linking is the family's model, not
+  // an experiment, and every process has one shared memory that each module
+  // imports (the driver passes both for every link it makes; a bare `ld`
+  // gets them here). An object built without atomics cannot share it, and
+  // the link says so.
+  bool gnuShared = ctx.arg.gnuDialect && args.hasArg(OPT_shared);
+  if (gnuShared)
+    ctx.arg.experimentalPic = true;
   ctx.arg.entry = getEntry(args);
   ctx.arg.exportAll = args.hasArg(OPT_export_all);
   ctx.arg.exportTable = args.hasArg(OPT_export_table);
@@ -834,7 +850,7 @@ static void readConfigs(opt::InputArgList &args) {
     ctx.arg.memoryExport = memoryName;
   }
 
-  ctx.arg.sharedMemory = args.hasArg(OPT_shared_memory);
+  ctx.arg.sharedMemory = args.hasArg(OPT_shared_memory) || gnuShared;
   ctx.arg.soName = args.getLastArgValue(OPT_soname);
   ctx.arg.importTable = args.hasArg(OPT_import_table);
   ctx.arg.importUndefined = args.hasArg(OPT_import_undefined);
@@ -1803,8 +1819,18 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // ld's shared-library options (-shared, -soname, -rpath, --version-script,
   // --as-needed, -z defs, --whole-archive). Under any other name the output is
   // unchanged, so the legacy family's libtool probes keep their answers.
+  //
+  // FIREBOX PATCH (firebox#H3V): on a wasm host (in-guest), `ld` and `ld.lld`
+  // are the system linker, which on Linux is the GNU dialect of the native
+  // object format; DriverDispatcher routes both names here on a wasm host. A
+  // Linux build that calls bare `ld` (perl's Configure does, for a non-ELF
+  // a.out) gets the same linker as <arch>-unknown-linux-muslfirebox-ld.
   StringRef progName = args::getFilenameWithoutExe(argsArr[0]);
-  bool gnuIdentity = progName.contains("-linux-muslfirebox");
+  bool gnuIdentity =
+      progName.contains("-linux-muslfirebox") ||
+      ((progName == "ld" || progName == "ld.lld") &&
+       Triple(sys::getProcessTriple()).isWasm());
+  ctx.arg.gnuDialect = gnuIdentity;
 
   // Handle --help
   if (args.hasArg(OPT_help)) {
@@ -1883,6 +1909,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   for (auto *arg : args.filtered(OPT_export_if_defined))
     ctx.arg.exportedSymbols.insert(arg->getValue());
+  // FIREBOX PATCH (firebox#H3V): a module's TLS and relocation entry points,
+  // which the Firebox loader calls; the muslfirebox driver passes the same
+  // list as --export-if-defined (#B16 L10) for the links it makes.
+  if (ctx.arg.gnuDialect && ctx.arg.shared)
+    for (const char *name :
+         {"__tls_size", "__tls_align", "__tls_base", "__wasm_init_tls",
+          "__wasm_apply_tls_relocs", "__wasm_apply_data_relocs"})
+      ctx.arg.exportedSymbols.insert(name);
 
   for (auto *arg : args.filtered(OPT_export)) {
     ctx.arg.exportedSymbols.insert(arg->getValue());

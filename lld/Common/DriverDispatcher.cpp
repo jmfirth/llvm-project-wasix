@@ -81,6 +81,13 @@ static std::optional<bool> isPETarget(llvm::ArrayRef<const char *> args) {
 }
 
 static Flavor parseProgname(StringRef progname) {
+  // FIREBOX PATCH (firebox#H3V): on a wasm host, the system linker `ld` (and
+  // `ld.lld`) links the host's own object format, as ld on an ELF host links
+  // ELF: the wasm flavor, in its GNU-compatible dialect.
+  if ((progname == "ld" || progname == "ld.lld") &&
+      Triple(sys::getProcessTriple()).isWasm())
+    return Wasm;
+
   // Use GNU driver for "ld" by default.
   if (progname == "ld")
     return Gnu;

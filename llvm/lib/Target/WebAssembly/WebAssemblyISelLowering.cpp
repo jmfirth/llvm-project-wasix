@@ -1407,6 +1407,14 @@ WebAssemblyTargetLowering::LowerCall(CallLoweringInfo &CLI,
   CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
 
   if (IsVarArg) {
+    // PROTOTYPE firebox#W2A (not adopted): on wasm64 Firebox Linux every
+    // variadic argument takes a pointer-width slot and a narrower integer is
+    // zero-extended into it, as a 32-bit register write does on x86-64 and
+    // aarch64. A callee that reads long/size_t where the caller wrote an int
+    // then reads the caller's value. clang's EmitVAArg reads with the same
+    // slot size. Legacy and wasm32 keep the tool-conventions layout.
+    bool WideSlots = Subtarget->hasAddr64() &&
+                     Subtarget->getTargetTriple().isFireboxLinux();
     // Outgoing non-fixed arguments are placed in a buffer. First
     // compute their offsets and the total amount of buffer space needed.
     for (unsigned I = NumFixedArgs; I < Outs.size(); ++I) {
@@ -1414,11 +1422,21 @@ WebAssemblyTargetLowering::LowerCall(CallLoweringInfo &CLI,
       SDValue &Arg = OutVals[I];
       EVT VT = Arg.getValueType();
       assert(VT != MVT::iPTR && "Legalized args should be concrete");
+      if (WideSlots && VT.isScalarInteger() && VT.getSizeInBits() < 64) {
+        Arg = DAG.getNode(Out.Flags.isSExt() ? ISD::SIGN_EXTEND
+                                             : ISD::ZERO_EXTEND,
+                          DL, MVT::i64, Arg);
+        VT = MVT::i64;
+      }
       Type *Ty = VT.getTypeForEVT(*DAG.getContext());
       Align Alignment =
           std::max(Out.Flags.getNonZeroOrigAlign(), Layout.getABITypeAlign(Ty));
-      unsigned Offset =
-          CCInfo.AllocateStack(Layout.getTypeAllocSize(Ty), Alignment);
+      uint64_t Size = Layout.getTypeAllocSize(Ty);
+      if (WideSlots) {
+        Alignment = std::max(Alignment, Align(8));
+        Size = alignTo(Size, 8);
+      }
+      unsigned Offset = CCInfo.AllocateStack(Size, Alignment);
       CCInfo.addLoc(CCValAssign::getMem(ArgLocs.size(), VT.getSimpleVT(),
                                         Offset, VT.getSimpleVT(),
                                         CCValAssign::Full));

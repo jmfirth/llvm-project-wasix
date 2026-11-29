@@ -160,9 +160,14 @@ RValue WebAssemblyABIInfo::EmitVAArg(CodeGenFunction &CGF, Address VAListAddr,
   bool IsIndirect = isAggregateTypeForABI(Ty) &&
                     !isEmptyRecord(getContext(), Ty, true) &&
                     !isSingleElementStruct(Ty, getContext());
+  // PROTOTYPE firebox#W2A (not adopted): wasm64 Firebox Linux reads every
+  // variadic argument from a pointer-width slot, matching the caller's
+  // layout in WebAssemblyTargetLowering::LowerCall.
+  const llvm::Triple &T = getTarget().getTriple();
+  unsigned SlotSize = T.isWasm() && T.isArch64Bit() && T.isFireboxLinux() ? 8 : 4;
   return emitVoidPtrVAArg(CGF, VAListAddr, Ty, IsIndirect,
                           getContext().getTypeInfoInChars(Ty),
-                          CharUnits::fromQuantity(4),
+                          CharUnits::fromQuantity(SlotSize),
                           /*AllowHigherAlign=*/true, Slot);
 }
 

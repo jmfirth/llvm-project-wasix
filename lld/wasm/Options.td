@@ -185,6 +185,14 @@ defm allow_shlib_undefined: B<"allow-shlib-undefined",
     "them; the loader binds them)",
     "Diagnose unresolved references in shared libraries (not supported)">;
 
+// GNU ld's -f NAME, also joined (-fNAME), which bfd's getopt accepts and ELF
+// lld's Separate alias does not: perl's Configure passes ccflags'
+// -fstack-protector-strong to a bare `ld` (firebox#H3V).
+defm auxiliary: Eq<"auxiliary",
+    "Set DT_AUXILIARY (ignored with a warning: a wasm module has no filters)">;
+def: JoinedOrSeparate<["-"], "f">, Alias<auxiliary>,
+  HelpText<"Alias for --auxiliary">;
+
 defm as_needed: B<"as-needed",
     "Only record NEEDED for shared libraries if used",
     "Always record NEEDED for shared libraries (default)">;

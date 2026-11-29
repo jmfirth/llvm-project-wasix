@@ -36,3 +36,14 @@ foo:
   .functype foo () -> (i32)
   i32.const 0
   end_function
+
+## GNU ld's -f NAME / --auxiliary (firebox#H3V): no filters in wasm, so the
+## entry is dropped with a warning and the output is otherwise unchanged; the
+## joined -fNAME bfd accepts is accepted too. Longer options still win.
+# RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so -fstack-protector-strong \
+# RUN:   -f libfiltee.so --auxiliary=libb.so 2>&1 | FileCheck %s --check-prefix=AUX
+# RUN: cmp %t.base.so %t.so
+# AUX: warning: --auxiliary stack-protector-strong ignored: a wasm module has no auxiliary filters
+# AUX: warning: --auxiliary libfiltee.so ignored
+# AUX: warning: --auxiliary libb.so ignored
+# RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so -fatal-warnings 2>&1 | count 0

@@ -940,6 +940,16 @@ static void readConfigs(opt::InputArgList &args) {
   if (args.hasArg(OPT_no_allow_shlib_undefined))
     error("--no-allow-shlib-undefined is not supported: wasm-ld does not "
           "check the undefined symbols of shared libraries");
+  // FIREBOX PATCH (firebox#H3V): --auxiliary / -f NAME makes an ELF shared
+  // object an auxiliary filter of NAME (DT_AUXILIARY): ld.so prefers NAME's
+  // definitions when NAME loads, and ignores the entry when it does not.
+  // dylink.0 has no filters, so the entry is dropped, which is the Linux
+  // outcome whenever NAME is not a library (perl's Configure hands a bare
+  // `ld` -fstack-protector-strong, which GNU ld reads as `-f
+  // stack-protector-strong`); the warning says so for the other case.
+  for (auto *arg : args.filtered(OPT_auxiliary))
+    warn("--auxiliary " + StringRef(arg->getValue()) +
+         " ignored: a wasm module has no auxiliary filters");
 
   // FIREBOX PATCH (firebox#4AK): GNU ld permits a version script to name a
   // symbol nothing defines; ELF lld's --no-undefined-version refuses it.

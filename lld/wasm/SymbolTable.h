@@ -42,7 +42,8 @@ public:
 
   void addFile(InputFile *file, StringRef symName = {});
 
-  void compileBitcodeFiles();
+  // FIREBOX PATCH (firebox#B16 R review r2): returns LTO's output objects
+  std::vector<ObjFile *> compileBitcodeFiles();
 
   Symbol *find(StringRef name);
 

@@ -492,3 +492,100 @@
 // RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_CXX %s
 // FBX_CXX: wasm-ld{{.*}}" "-lc++" "-lc++abi" "-lunwind"
+
+// The link-input recorder (firebox#B16 R, R4a) lives in wasm-ld, which reads
+// FIREBOX_LINK_RECORD_DIR, FIREBOX_LINK_BUILD_ID and FIREBOX_LINK_RECORD_PACKAGE
+// itself, so the driver adds no record flag and no job of its own after the
+// link, ever: a failed link would never reach one. With the record directory unset (every
+// user's build) it adds no Firebox flag at all.
+// RUN: env -u FIREBOX_LINK_RECORD_DIR -u FIREBOX_LINK_RECORD_PACKAGE \
+// RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_REC_OFF %s
+// FBX_REC_OFF-NOT: "--firebox-
+// FBX_REC_OFF-NOT: --why-extract
+// FBX_REC_OFF-NOT: "-Map
+
+// A Firebox Linux link of a recipe build: wasm-ld refuses a member of a
+// legacy-family archive (firebox#B16 P1-4), told the sysroot to judge by. The
+// user's own --why-extract, -Map and --trace are passed once, unchanged.
+// RUN: env FIREBOX_LINK_RECORD_DIR=%t.rec FIREBOX_LINK_RECORD_PACKAGE=probe \
+// RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s \
+// RUN:   -Wl,--why-extract=user.why -Wl,-Map=user.map -Wl,--trace 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_REC_ON -DSYSROOT=%t %s
+// FBX_REC_ON: wasm-ld{{.*}}" "--why-extract=user.why" "-Map=user.map" "--trace"
+// FBX_REC_ON-SAME: "--firebox-refuse-legacy-members=[[SYSROOT]]"
+// FBX_REC_ON-NOT: --why-extract
+// FBX_REC_ON-NOT: firebox-link-record
+// RUN: env FIREBOX_LINK_RECORD_DIR=%t.rec FIREBOX_LINK_RECORD_PACKAGE=probe \
+// RUN:   %clang -### --target=wasm32-wasip1 %s 2>&1 | FileCheck -check-prefix=FBX_REC_WASI %s
+// FBX_REC_WASI-NOT: "--firebox-
+
+// A relocatable link is refused the same way (it may copy members into a
+// package object). The package is wasm-ld's to check, not the driver's.
+// RUN: env -u FIREBOX_LINK_RECORD_PACKAGE FIREBOX_LINK_RECORD_DIR=%t.rec \
+// RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox -r %s -o %t.part.o 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_REC_R %s
+// FBX_REC_R: wasm-ld{{.*}}" "-r"{{.*}}"--firebox-refuse-legacy-members=
+// FBX_REC_R-NOT: firebox-link-record
+// FBX_REC_R-NOT: error:
+
+// A post-link rewrite (firebox#B16 R4c). Under wasm-ld's recording conditions
+// (the three variables set, and ../begin naming the build) the driver runs
+// wasm-opt through its own --firebox-record-rewrite, which records the sha of
+// the module before and after the rewrite; in every other build the wasm-opt
+// job is today's, byte for byte.
+// RUN: rm -rf %t.rw && mkdir -p %t.rw/bin %t.rw/rec
+// RUN: echo '#!/bin/sh' > %t.rw/bin/wasm-opt
+// RUN: echo 'echo rewritten > "$4"' >> %t.rw/bin/wasm-opt
+// RUN: echo '#!/bin/sh' > %t.rw/bin/fail
+// RUN: echo 'exit 3' >> %t.rw/bin/fail
+// RUN: chmod +x %t.rw/bin/wasm-opt %t.rw/bin/fail
+// RUN: echo 'firebox-build-begin 1' > %t.rw/begin
+// RUN: echo 'build b' >> %t.rw/begin
+// RUN: echo 'package t' >> %t.rw/begin
+// RUN: env FIREBOX_LINK_RECORD_DIR=%t.rw/rec FIREBOX_LINK_BUILD_ID=b FIREBOX_LINK_RECORD_PACKAGE=t \
+// RUN:   %clang -### -O2 --target=wasm32-unknown-unknown -B%t.rw/bin %s -o %t.rw/a.wasm 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_RW_ON %s
+// FBX_RW_ON: wasm-ld{{.*}}" "--keep-section=target_features"
+// FBX_RW_ON-NEXT: "{{[^"]*}}clang{{[^"]*}}" "--firebox-record-rewrite" "[[OUT:[^"]*a.wasm]]" "[[OUT]]" "--" "{{[^"]*}}wasm-opt" "[[OUT]]" "-O2" "-o" "[[OUT]]"{{$}}
+// RUN: env -u FIREBOX_LINK_RECORD_DIR -u FIREBOX_LINK_BUILD_ID -u FIREBOX_LINK_RECORD_PACKAGE \
+// RUN:   %clang -### -O2 --target=wasm32-unknown-unknown -B%t.rw/bin %s -o %t.rw/a.wasm 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_RW_OFF --implicit-check-not=--firebox-record-rewrite %s
+// RUN: env FIREBOX_LINK_RECORD_DIR=%t.rw/rec FIREBOX_LINK_BUILD_ID=other FIREBOX_LINK_RECORD_PACKAGE=t \
+// RUN:   %clang -### -O2 --target=wasm32-unknown-unknown -B%t.rw/bin %s -o %t.rw/a.wasm 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_RW_OFF --implicit-check-not=--firebox-record-rewrite %s
+// RUN: env -u FIREBOX_LINK_RECORD_PACKAGE FIREBOX_LINK_RECORD_DIR=%t.rw/rec FIREBOX_LINK_BUILD_ID=b \
+// RUN:   %clang -### -O2 --target=wasm32-unknown-unknown -B%t.rw/bin %s -o %t.rw/a.wasm 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_RW_OFF --implicit-check-not=--firebox-record-rewrite %s
+// RUN: env FIREBOX_LINK_RECORD_DIR=%t.rw/none FIREBOX_LINK_BUILD_ID=b FIREBOX_LINK_RECORD_PACKAGE=t \
+// RUN:   %clang -### -O2 --target=wasm32-unknown-unknown -B%t.rw/bin %s -o %t.rw/a.wasm 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_RW_OFF --implicit-check-not=--firebox-record-rewrite %s
+// FBX_RW_OFF: wasm-ld{{.*}}" "--keep-section=target_features"
+// FBX_RW_OFF-NEXT: {{^}} "{{[^"]*}}wasm-opt" "[[OUT:[^"]*a.wasm]]" "-O2" "-o" "[[OUT]]"{{$}}
+
+// The mode itself: one sealed `firebox-link-rewrite 1` filed through .pending/.
+// RUN: echo a > %t.rw/m.wasm
+// RUN: env FIREBOX_LINK_RECORD_DIR=%t.rw/rec FIREBOX_LINK_BUILD_ID=b FIREBOX_LINK_RECORD_PACKAGE=t \
+// RUN:   %clang --firebox-record-rewrite %t.rw/m.wasm %t.rw/m.wasm -- \
+// RUN:   %t.rw/bin/wasm-opt %t.rw/m.wasm -O2 -o %t.rw/m.wasm
+// RUN: ls %t.rw/rec/b | count 1
+// RUN: ls %t.rw/rec/.pending | count 0
+// RUN: cat %t.rw/rec/b/*.rewrite | FileCheck -check-prefix=FBX_RW_FILE -DTOOL=%t.rw/bin/wasm-opt %s
+// FBX_RW_FILE:      {{^}}firebox-link-rewrite 1{{$}}
+// FBX_RW_FILE-NEXT: {{^}}build b{{$}}
+// FBX_RW_FILE-NEXT: {{^}}package t{{$}}
+// FBX_RW_FILE-NEXT: {{^}}rewrite 87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7 352ba0d353cfab371075ce46e61ebd848e7148b2f3f0459e99200ce354e0a7fa [[TOOL]]{{$}}
+// FBX_RW_FILE-NEXT: {{^}}end 3 {{[0-9a-f]{64}$}}
+// FBX_RW_FILE-NOT: {{.}}
+
+// A rewrite that fails files nothing and fails the job; a variable wasm-ld
+// would refuse fails the mode before the tool runs.
+// RUN: rm -rf %t.rw/rec/b && mkdir -p %t.rw/rec/b
+// RUN: env FIREBOX_LINK_RECORD_DIR=%t.rw/rec FIREBOX_LINK_BUILD_ID=b FIREBOX_LINK_RECORD_PACKAGE=t \
+// RUN:   not %clang --firebox-record-rewrite %t.rw/m.wasm %t.rw/m.wasm -- %t.rw/bin/fail
+// RUN: ls %t.rw/rec/b | count 0
+// RUN: env FIREBOX_LINK_RECORD_DIR=rec FIREBOX_LINK_BUILD_ID=b FIREBOX_LINK_RECORD_PACKAGE=t \
+// RUN:   not %clang --firebox-record-rewrite %t.rw/m.wasm %t.rw/m.wasm -- %t.rw/bin/wasm-opt 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_RW_BAD %s
+// FBX_RW_BAD: error: firebox link rewrite: FIREBOX_LINK_RECORD_DIR=rec must be an absolute directory
+// RUN: ls %t.rw/rec/b | count 0

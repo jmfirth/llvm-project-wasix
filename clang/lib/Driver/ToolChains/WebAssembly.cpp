@@ -339,18 +339,25 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                                   : Args.MakeArgString(Path);
     }
     rewriteFireboxLinuxLibc(CmdArgs, LibcSpec, LibcName);
-    // What the loader supplies, as ld.so supplies its own symbols to every
-    // process: the __c_longjmp and __cpp_exception tags, which #NAT sizes to
-    // the main module's memory. The provider imports them too, and wasm-ld
-    // binds no tag through a shared library, so a PIE that uses setjmp or
-    // C++ EH would otherwise fail `undefined symbol: __c_longjmp`. The sysroot
-    // names them in a wasm-ld stub library, so only these are imported and
-    // any other undefined symbol still fails the link.
-    if (IsPIE && !Args.hasArg(options::OPT_nostdlib, options::OPT_nodefaultlibs)) {
-      std::string Stub = ToolChain.GetFilePath("firebox-loader.stub");
-      if (Stub != "firebox-loader.stub")
-        CmdArgs.push_back(Args.MakeArgString(Stub));
-    }
+  }
+
+  // What the loader supplies to every module of a process, as ld.so supplies
+  // its own symbols: the __c_longjmp and __cpp_exception tags, which #NAT
+  // sizes to the main module's memory. The provider imports them, and wasm-ld
+  // binds no tag through a shared library, so any dynamic module that uses
+  // setjmp or wasm EH (a PIE, a -shared library, a -no-pie dynamic main)
+  // fails `undefined symbol: __c_longjmp` without this: the sysroot names the
+  // two tags in a wasm-ld stub library, so only they become imports and any
+  // other undefined symbol still fails the link. It goes on EVERY dynamic
+  // link (firebox#B16 L10), -nostdlib and -nodefaultlibs included: the tags
+  // are the loader's, not libc's, so opting out of libc does not change who
+  // owns them, and a stub entry imports a name only when the module
+  // references it, so a module that uses neither tag is byte-identical. A
+  // -static main owns the process, and its libc.a defines both; -r defers.
+  if (IsFireboxLinux && !IsStatic && !IsRelocatable) {
+    std::string Stub = ToolChain.GetFilePath("firebox-loader.stub");
+    if (Stub != "firebox-loader.stub")
+      CmdArgs.push_back(Args.MakeArgString(Stub));
   }
 
   if (WantsPthread(ToolChain.getTriple(), Args))

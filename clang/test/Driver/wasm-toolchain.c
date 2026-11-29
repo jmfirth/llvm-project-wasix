@@ -462,14 +462,32 @@
 // RUN: %clang -### --target=wasm32-wasip1 -c %s 2>&1 | FileCheck -check-prefix=WASI_VIS %s
 // WASI_VIS: "-fvisibility=hidden"
 
-// A PIE imports the loader's tags through the sysroot's stub library, when
-// the sysroot has one; C++ links libunwind after libc++abi.
+// Every dynamic link imports the loader's tags through the sysroot's stub
+// library, when the sysroot has one: a PIE, a -shared library, a -no-pie
+// dynamic main, and under -nostdlib/-nodefaultlibs too, because the tags are
+// the loader's, not libc's. A -static main (libc.a defines them) and -r do
+// not. C++ links libunwind after libc++abi.
 // RUN: touch %t/lib/wasm32-linux-muslfirebox/firebox-loader.stub
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_STUB %s
 // FBX_STUB: wasm-ld{{.*}}" "Scrt1.o" "{{[^"]*}}" "[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/firebox-loader.stub" "--shared-memory"
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -shared %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_STUB_SHARED %s
+// FBX_STUB_SHARED: wasm-ld{{.*}}" "-shared" {{.*}} "{{[^"]*}}/lib/wasm32-linux-muslfirebox/firebox-loader.stub" "--shared-memory" "{{[^"]*}}/libc.musl-wasm32.so.1"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -no-pie %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_STUB_NOPIE %s
+// FBX_STUB_NOPIE: wasm-ld{{.*}}" "crt1.o" "{{[^"]*}}" "[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/firebox-loader.stub"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -shared -nostdlib %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_STUB_NOSTD %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -nodefaultlibs %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_STUB_NOSTD %s
+// FBX_STUB_NOSTD: wasm-ld{{.*}}" "{{[^"]*}}/lib/wasm32-linux-muslfirebox/firebox-loader.stub"
+// FBX_STUB_NOSTD-NOT: libc.musl
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -static %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_NOSTUB %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -r %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_NOSTUB %s
+// FBX_NOSTUB: wasm-ld
 // FBX_NOSTUB-NOT: firebox-loader.stub
 // RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_CXX %s

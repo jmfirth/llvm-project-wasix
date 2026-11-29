@@ -890,6 +890,18 @@ set(wasm64_SOURCES ${wasm_SOURCES})
 #     on (they ship before libc).
 list(REMOVE_ITEM wasm32_SOURCES emutls.c enable_execute_stack.c eprintf.c)
 list(REMOVE_ITEM wasm64_SOURCES emutls.c enable_execute_stack.c eprintf.c)
+# Firebox Linux (wasm{32,64}-unknown-linux-muslfirebox, firebox#B16 L10): the
+# __c_longjmp and __cpp_exception tags are not the builtins'. A process has
+# exactly one of each: the loader supplies them to every dynamic module (the
+# libc provider, every PIE and -shared library imports them from env), and a
+# -static main takes them from libc.a. Under this triple's default wasm EH
+# these two objects DEFINE the tags, so a provider or a -shared library
+# linked against the builtins would own a private tag and a throw or longjmp
+# would silently miss every handler in another module (MEASURED by L2).
+if("${COMPILER_RT_DEFAULT_TARGET_TRIPLE}" MATCHES "muslfirebox")
+  list(REMOVE_ITEM wasm32_SOURCES wasm/__c_longjmp.S wasm/__cpp_exception.S)
+  list(REMOVE_ITEM wasm64_SOURCES wasm/__c_longjmp.S wasm/__cpp_exception.S)
+endif()
 
 set(ve_SOURCES
   ve/grow_stack.S

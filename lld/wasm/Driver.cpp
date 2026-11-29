@@ -315,14 +315,21 @@ std::vector<std::pair<MemoryBufferRef, uint64_t>> static getArchiveMembers(
 //
 // With FIREBOX_LINK_RECORD_DIR (an absolute directory), FIREBOX_LINK_BUILD_ID
 // and FIREBOX_LINK_RECORD_PACKAGE set (a recipe build, #B16 R4b exports them;
-// every user's build sets none, and then nothing here runs), wasm-ld records
-// EVERY link it is asked to make, a failed one and a `-r` one included:
+// every user's build sets none, and then nothing here runs), and with
+// $FIREBOX_LINK_RECORD_DIR/../begin naming that build (R4b's bracket writes
+// it, `firebox-build-begin 1` then `build <id>`; a guest that does not mount
+// the directory at its host path sees no begin, so writes nothing and the
+// package forces), wasm-ld records EVERY link it is asked to make, direct
+// invocations (a cargo linker shim, a recipe's own `wasm-ld`) as well as
+// the clang driver's, a failed one and a `-r` one included:
 // configure probes are links, and a probe that failed to find `foo` is exactly
 // what a libc change that adds `foo` flips (#B16 R review r3). The record is
 // written when the link ends, on success, on error, and on a fatal error
 // (ErrorHandler::exitCallback); a link that never reaches its end (a crash, a
 // kill) leaves its `<nonce>.link` marker and no record, and a reader takes
-// that as a link it cannot see. The planner (scripts/libc-abi-manifest.py
+// that as a link it cannot see. --help, and -v or --version without a link,
+// are no link: they are not recorded and exit as they would unrecorded. The
+// planner (scripts/libc-abi-manifest.py
 // `read_link_record`) predicts from the records whether a fresh build against
 // a changed libc could differ; per-member bytes cannot answer that (#B16 P1:
 // an added member earlier in the search order, two definers reordered, a
@@ -348,6 +355,9 @@ std::vector<std::pair<MemoryBufferRef, uint64_t>> static getArchiveMembers(
 //   build <build id>
 //   link <nonce>
 //   package <the recipe's package>
+//   writer <sha256 of this wasm-ld's executable>|none <its path>
+//   version <this wasm-ld's version line>  (a recipe can run another linker
+//                             than the one its launcher resolved)
 //   status ok|failed
 //   output <sha256 of the file wasm-ld wrote>|none   (none unless ok; a later
 //                             rewrite of it, the clang driver's wasm-opt or a
@@ -396,7 +406,7 @@ struct LinkRecordFile {
 };
 struct LinkRecordState {
   bool on = false;
-  std::string dir, build, nonce, package, begun;
+  std::string dir, build, nonce, package, begun, writer;
   std::vector<LinkRecordFile> files;
   std::vector<std::string> missing;
   std::set<std::string> roots;
@@ -440,11 +450,26 @@ static bool isLinkRecordBuildId(StringRef s) {
          });
 }
 
-static void beginLinkRecord() {
+// $FIREBOX_LINK_RECORD_DIR/../begin is R4b's begin marker of this build.
+static bool linkRecordBuildBegun(StringRef dir, StringRef build) {
+  SmallString<256> begin(dir);
+  path::append(begin, "..", "begin");
+  auto mb = MemoryBuffer::getFile(begin, /*IsText=*/true);
+  if (!mb)
+    return false;
+  SmallVector<StringRef, 8> lines;
+  (*mb)->getBuffer().split(lines, '\n', /*MaxSplit=*/8);
+  return lines.size() > 2 && lines[0] == "firebox-build-begin 1" &&
+         llvm::is_contained(ArrayRef(lines).drop_front().drop_back(),
+                            ("build " + build).str());
+}
+
+static void beginLinkRecord(const char *argv0) {
   linkRecord = LinkRecordState();
   std::optional<std::string> dir = sys::Process::GetEnv(linkRecordDirEnv);
   std::optional<std::string> build = sys::Process::GetEnv(linkRecordBuildEnv);
-  if (!dir || dir->empty() || !build || build->empty())
+  if (!dir || dir->empty() || !build || build->empty() ||
+      !linkRecordBuildBegun(*dir, *build))
     return;
   std::string package =
       sys::Process::GetEnv(linkRecordPackageEnv).value_or("");
@@ -493,6 +518,19 @@ static void beginLinkRecord() {
   }
   sys::Process::SafelyCloseFileDescriptor(fd);
   linkRecord.begun = std::string(begun);
+  // the writer's identity: its executable's bytes, and its version line
+  std::string exe = sys::fs::getMainExecutable(
+      argv0, reinterpret_cast<void *>(&beginLinkRecord));
+  std::string exeSha = "none";
+  if (!exe.empty())
+    if (auto mb = MemoryBuffer::getFile(exe, /*IsText=*/false,
+                                        /*RequiresNullTerminator=*/false))
+      exeSha = linkRecordDigest((*mb)->getBuffer());
+  std::string version = getLLDVersion();
+  std::replace(version.begin(), version.end(), '\n', ' ');
+  linkRecord.writer = "writer " + exeSha + " " +
+                      (exe.empty() ? std::string(argv0) : exe) +
+                      "\nversion " + version + "\n";
   linkRecord.on = true;
 }
 
@@ -686,7 +724,8 @@ static void finishLinkRecord(bool exiting) {
       return;
   }
   std::string head = "firebox-link-record 3\nbuild " + r.build + "\nlink " +
-                     r.nonce + "\npackage " + r.package + "\nstatus " +
+                     r.nonce + "\npackage " + r.package + "\n" + r.writer +
+                     "status " +
                      (ok ? "ok" : "failed") + "\noutput " + output + "\n";
   SmallString<256> to(r.dir);
   path::append(to, r.build, r.nonce + ".rec");
@@ -1770,7 +1809,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   linkRecord = LinkRecordState();
   if (!args.hasArg(OPT_help) && !args.hasArg(OPT_version) &&
       !(args.hasArg(OPT_v) && !args.hasArg(OPT_INPUT)))
-    beginLinkRecord();
+    beginLinkRecord(argsArr[0]);
   refuseLegacySysroot.reset();
   if (auto *arg = args.getLastArg(OPT_firebox_refuse_legacy_members))
     refuseLegacySysroot = std::string(arg->getValue());

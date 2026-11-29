@@ -255,6 +255,12 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
       // __stack_pointer): Linux's default 8 MiB, not wasm-ld's 64 KiB.
       CmdArgs.push_back("-z");
       CmdArgs.push_back("stack-size=8388608");
+      // A -static main defines the process's function table (a PIE imports
+      // env.__indirect_function_table, so the host already sees it), and the
+      // host reads it to call through a function pointer: call_dynamic checks
+      // the callee's wasm type there, and refuses every libffi ffi_call when
+      // the table is not exported. firebox#YR3.
+      CmdArgs.push_back("--export-table");
     }
   }
 

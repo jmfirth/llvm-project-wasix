@@ -359,6 +359,7 @@
 // FBX_PIE-NOT: "-lc"
 // FBX_PIE-NOT: "-lpthread"
 // FBX_PIE-NOT: --table-base
+// FBX_PIE-NOT: --export-table
 
 // A non-PIE main fixes its table base past SIG_DFL/SIG_IGN/SIG_HOLD.
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -no-pie %s 2>&1 \
@@ -404,7 +405,7 @@
 // RUN: touch %t/lib/wasm32-linux-muslfirebox/static/crt1.o
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -static %s -lc 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_STATIC %s
-// FBX_STATIC: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "-z" "stack-size=8388608" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/static" "-L[[SYSROOT]]/lib/wasm32-linux-muslfirebox" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/crt1.o" {{.*}} "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/libc.a"
+// FBX_STATIC: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "-z" "stack-size=8388608" "--export-table" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/static" "-L[[SYSROOT]]/lib/wasm32-linux-muslfirebox" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/crt1.o" {{.*}} "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/libc.a"
 // FBX_STATIC-NOT: libc.musl
 // FBX_STATIC-NOT: "-lc"
 // FBX_STATIC-NOT: libc.a"

@@ -200,6 +200,10 @@ static bool isFireboxLegacyLibDir(StringRef Dir, StringRef SysRoot) {
   std::string Canon = fireboxCanonicalDir(Dir);
   StringRef Parent = llvm::sys::path::parent_path(Canon);
   StringRef Leaf = llvm::sys::path::filename(Canon);
+  // a multiarch directory's LTO subdirectory (<dir>/llvm-lto/<version>, which
+  // the driver searches under LTO) belongs to that directory's family
+  if (llvm::sys::path::filename(Parent) == "llvm-lto")
+    return isFireboxLegacyLibDir(llvm::sys::path::parent_path(Parent), SysRoot);
   // a legacy multiarch leaf: any wasm triple but the Firebox Linux ones
   bool LegacyLeaf = (Leaf.starts_with("wasm32-") || Leaf.starts_with("wasm64-")) &&
                     !Leaf.ends_with("-linux-muslfirebox");

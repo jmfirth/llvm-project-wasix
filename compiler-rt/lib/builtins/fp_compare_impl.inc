@@ -15,6 +15,13 @@
 #if defined(__aarch64__) || defined(__arm64ec__)
 // AArch64 GCC overrides libgcc_cmp_return to use int instead of long.
 typedef int CMP_RESULT;
+#elif defined(__wasm__)
+// firebox#B16 L12: WebAssembly's libcall table types every soft-float compare
+// as returning i32 (WebAssemblyRuntimeLibcallSignatures.cpp), at both memory
+// widths. On wasm64 long is 64 bits, so the default below defined these as
+// returning i64; wasm-ld then replaced each call with a signature-mismatch
+// trap, and a long double comparison (or printf("%Lf")) hit `unreachable`.
+typedef int CMP_RESULT;
 #elif __SIZEOF_POINTER__ == 8 && __SIZEOF_LONG__ == 4
 // LLP64 ABIs use long long instead of long.
 typedef long long CMP_RESULT;

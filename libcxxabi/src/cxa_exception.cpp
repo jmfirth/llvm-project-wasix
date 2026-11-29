@@ -140,8 +140,15 @@ exception_cleanup_func(_Unwind_Reason_Code reason, _Unwind_Exception* unwind_exc
     __cxa_decrement_exception_refcount(unwind_exception + 1);
 }
 
-#if defined(__WASM_EXCEPTIONS__) && defined(__wasi__)
+#if defined(__WASM_EXCEPTIONS__) && (defined(__wasi__) || (defined(__linux__) && !defined(__wali__)))
 // firebox#ZVA — the no-handler path, for a target with no phase-1 search.
+//
+// firebox#B16 L12: Firebox Linux (wasm{32,64}-unknown-linux-muslfirebox) too.
+// It is wasm EH with the same missing search phase, and its libc provider is
+// built from the same libc-bottom-half, guard and hook included; without this
+// arm an uncaught throw there traps instead of reaching std::terminate (and
+// abort's SIGABRT), which is what Linux does. WALI's linux-musl (__wali__)
+// has no such libc guard, so it stays out.
 //
 // Wasm EH has no search phase: _Unwind_RaiseException is a bare `throw` and
 // never returns, so the failed_throw() calls below are dead code there and an

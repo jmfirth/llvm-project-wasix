@@ -99,3 +99,17 @@ d:
 # RUN: mv %t/root/usr/lib/libm.a %t/root/usr/lib/wasm32-linux-muslfirebox/libm.a
 # RUN: not wasm-ld --sysroot=%t/root -shared --experimental-pic --shared-memory --unresolved-symbols=import-dynamic %t/a.o -lm -o %t/f.so 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=NOLM
+
+## wasm64: the provider NEEDED and the default directories follow the width.
+# RUN: printf '.globl f64\nf64:\n.functype f64 () -> ()\nend_function\n.section .custom_section.target_features,"",@\n.int8 2\n.int8 43\n.int8 7\n.ascii "atomics"\n.int8 43\n.int8 11\n.ascii "bulk-memory"\n' \
+# RUN:   | llvm-mc -filetype=obj -triple=wasm64-unknown-unknown - -o %t/a64.o
+# RUN: echo '.globl lm_fn; lm_fn: .functype lm_fn () -> (); end_function' \
+# RUN:   | llvm-mc -filetype=obj -triple=wasm64-unknown-unknown - -o %t/lm64.o
+# RUN: rm -f %t/root/usr/lib/wasm64-linux-muslfirebox/libm.a
+# RUN: llvm-ar rcs %t/root/usr/lib/wasm64-linux-muslfirebox/libm.a %t/lm64.o
+# RUN: %t/wasm32-unknown-linux-muslfirebox-ld -mwasm64 --sysroot=%t/root -shared %t/a64.o -lm -o %t/g.so --verbose 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=DEF64
+# DEF64: Loading: {{.*}}root/usr/lib/wasm64-linux-muslfirebox/libm.a
+# RUN: obj2yaml %t/g.so | FileCheck %s --check-prefix=NEED64
+# NEED64:      Needed:
+# NEED64-NEXT:   - libc.musl-wasm64.so.1

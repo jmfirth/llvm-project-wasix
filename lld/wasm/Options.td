@@ -208,7 +208,7 @@ defm exclude_libs: Eq<"exclude-libs",
     "Exclude static libraries from automatic export">;
 
 defm hash_style: Eq<"hash-style",
-    "Specify hash style (sysv, gnu or both); wasm has no symbol hash table">;
+    "Refused: wasm has no ELF symbol hash table (GNU ld offers it for ELF only)">;
 
 def no_undefined: F<"no-undefined">,
   HelpText<"Report unresolved symbols even if the linker is creating a shared "

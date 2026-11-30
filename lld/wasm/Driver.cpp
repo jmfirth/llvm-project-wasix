@@ -1435,8 +1435,10 @@ static void readConfigs(opt::InputArgList &args) {
 
   // FIREBOX PATCH (firebox#4AK): GNU ld options with no wasm effect, which
   // are accepted only where GNU ld accepts them.
-  //   --hash-style: ELF's symbol hash table (.hash / .gnu.hash); the loader
-  //     binds wasm exports by name, so there is no table to style.
+  //   --hash-style asks for an ELF symbol hash table (.hash / .gnu.hash) of a
+  //     given format. A wasm module has none to emit, and GNU ld offers the
+  //     option only for ELF output (it is part of its ELF emulations), so it
+  //     is refused, loudly, rather than accepted with nothing produced.
   //   --enable-new-dtags: DT_RUNPATH rather than DT_RPATH. dylink.0 has one
   //     runtime path, which the loader searches after LD_LIBRARY_PATH and for
   //     the importing module only, which is DT_RUNPATH, so this is already so.
@@ -1445,11 +1447,10 @@ static void readConfigs(opt::InputArgList &args) {
   //     of the shared libraries it links against; the loader binds them.
   //     --no-allow-shlib-undefined asks for that check, which wasm-ld does not
   //     have, so it is refused rather than accepted and ignored.
-  for (auto *arg : args.filtered(OPT_hash_style)) {
-    StringRef v = arg->getValue();
-    if (v != "sysv" && v != "gnu" && v != "both")
-      error("unknown --hash-style: " + v);
-  }
+  if (auto *arg = args.getLastArg(OPT_hash_style))
+    error("--hash-style=" + StringRef(arg->getValue()) +
+          " is not supported: a wasm module has no ELF symbol hash table "
+          "(.hash / .gnu.hash) to emit; the loader binds exports by name");
   if (args.hasArg(OPT_no_allow_shlib_undefined))
     error("--no-allow-shlib-undefined is not supported: wasm-ld does not "
           "check the undefined symbols of shared libraries");

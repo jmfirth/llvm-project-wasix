@@ -1,19 +1,27 @@
 # FIREBOX PATCH (firebox#4AK): GNU ld options Linux build systems pass on
 # shared links that ask for a property every wasm module already has. They
 # are accepted silently, where GNU ld accepts them, and change no byte of the
-# output; the ones that ask for something wasm-ld cannot do are refused.
+# output; the ones that ask for something wasm-ld cannot do (--hash-style,
+# --disable-new-dtags, --no-allow-shlib-undefined) are refused.
 
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown -o %t.o %s
 ## (Both links write %t.so: the output name is in the name section.)
 # RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so && mv %t.so %t.base.so
-# RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so --hash-style=gnu \
-# RUN:   --hash-style=sysv -hash-style=both --enable-new-dtags --allow-shlib-undefined \
-# RUN:   -z nodelete -znodelete -z now -z noexecstack 2>&1 | count 0
+# RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so --enable-new-dtags \
+# RUN:   --allow-shlib-undefined -z nodelete -znodelete -z now -z noexecstack 2>&1 | count 0
 # RUN: cmp %t.base.so %t.so
 
-# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --hash-style=elf 2>&1 \
+## --hash-style asks for an ELF hash table a wasm module cannot carry, and GNU
+## ld offers it for ELF output only: refused under every spelling and value.
+# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --hash-style=gnu 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=HASH
-# HASH: error: unknown --hash-style: elf
+# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so -hash-style=both 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=HASHB
+# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --hash-style sysv 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=HASHS
+# HASH: error: --hash-style=gnu is not supported: a wasm module has no ELF symbol hash table
+# HASHB: error: --hash-style=both is not supported
+# HASHS: error: --hash-style=sysv is not supported
 
 ## DT_RPATH's search order is not what the loader gives a runtime path.
 # RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --disable-new-dtags 2>&1 \

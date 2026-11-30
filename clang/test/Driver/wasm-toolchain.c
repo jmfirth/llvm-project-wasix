@@ -359,6 +359,7 @@
 // FBX_PIE-NOT: "-lc"
 // FBX_PIE-NOT: "-lpthread"
 // FBX_PIE-NOT: --table-base
+// FBX_PIE-NOT: --export-table
 
 // A non-PIE main fixes its table base past SIG_DFL/SIG_IGN/SIG_HOLD.
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -no-pie %s 2>&1 \
@@ -369,7 +370,7 @@
 // A shared object links no start file and names the provider once.
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -shared %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_SHARED %s
-// FBX_SHARED: wasm-ld{{.*}}" "-m" "wasm32" "--experimental-pic" "--export-if-defined=__tls_size" "--export-if-defined=__tls_align" "--export-if-defined=__tls_base" "--export-if-defined=__wasm_init_tls" "--export-if-defined=__wasm_apply_tls_relocs" "--export-if-defined=__wasm_apply_data_relocs" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "-shared" "{{[^"]*}}" "--shared-memory" "{{[^"]*}}/libc.musl-wasm32.so.1" "{{.*}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
+// FBX_SHARED: wasm-ld{{.*}}" "-m" "wasm32" "--experimental-pic" "--unresolved-symbols=import-dynamic" "--export-if-defined=__tls_size" "--export-if-defined=__tls_align" "--export-if-defined=__tls_base" "--export-if-defined=__wasm_init_tls" "--export-if-defined=__wasm_apply_tls_relocs" "--export-if-defined=__wasm_apply_data_relocs" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "-shared" "{{[^"]*}}" "--shared-memory" "{{[^"]*}}/libc.musl-wasm32.so.1" "{{.*}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
 // FBX_SHARED-NOT: crt1
 // FBX_SHARED-NOT: --table-base
 // FBX_SHARED-NOT: --entry
@@ -404,7 +405,7 @@
 // RUN: touch %t/lib/wasm32-linux-muslfirebox/static/crt1.o
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -static %s -lc 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_STATIC %s
-// FBX_STATIC: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "-z" "stack-size=8388608" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/static" "-L[[SYSROOT]]/lib/wasm32-linux-muslfirebox" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/crt1.o" {{.*}} "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/libc.a"
+// FBX_STATIC: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "-z" "stack-size=8388608" "--export-table" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/static" "-L[[SYSROOT]]/lib/wasm32-linux-muslfirebox" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/crt1.o" {{.*}} "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/libc.a"
 // FBX_STATIC-NOT: libc.musl
 // FBX_STATIC-NOT: "-lc"
 // FBX_STATIC-NOT: libc.a"
@@ -589,3 +590,88 @@
 // RUN:   | FileCheck -check-prefix=FBX_RW_BAD %s
 // FBX_RW_BAD: error: firebox link rewrite: FIREBOX_LINK_RECORD_DIR=rec must be an absolute directory
 // RUN: ls %t.rw/rec/b | count 0
+// firebox#E2H: as `gcc -shared` leaves them to ld.so, a shared object's
+// undefined symbols are imports the loader binds (against the executable, for
+// a Python/Perl/Node extension). The default precedes every user argument, so
+// Linux's opt-in to refuse them, -z defs or --no-undefined, still wins: wasm-ld
+// takes the last of them. Executables keep report-all.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -shared %s -Wl,-z,defs 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_SHARED_UNDEF %s
+// FBX_SHARED_UNDEF: wasm-ld{{.*}}" "--unresolved-symbols=import-dynamic" {{.*}} "-shared" {{.*}} "-z" "defs"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_MAIN_UNDEF %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -static %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_MAIN_UNDEF %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -r %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_MAIN_UNDEF %s
+// FBX_MAIN_UNDEF: wasm-ld
+// FBX_MAIN_UNDEF-NOT: --unresolved-symbols
+// RUN: %clang -### --target=wasm32-wasip1 --sysroot=%t -shared %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=LEGACY_SHARED_UNDEF %s
+// LEGACY_SHARED_UNDEF: wasm-ld
+// LEGACY_SHARED_UNDEF-NOT: --unresolved-symbols
+
+// firebox#2T7: the linux libc++ lives only under the multiarch directory, and
+// the generic <sysroot>/include/c++ (in-guest, /usr/include/c++/v1: the legacy
+// family's libc++) is neither probed for the version nor searched.
+// RUN: rm -rf %t.cxx && mkdir -p %t.cxx/include/wasm32-linux-muslfirebox/c++/v1 %t.cxx/include/c++/v1
+// RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t.cxx -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_CXX_INC %s
+// FBX_CXX_INC: "-internal-isystem" "[[SYSROOT:[^"]+]]/include/wasm32-linux-muslfirebox/c++/v1"
+// FBX_CXX_INC-NOT: "[[SYSROOT]]/include/c++/v1"
+// FBX_CXX_INC: "-internal-isystem" "[[SYSROOT]]/include/wasm32-linux-muslfirebox"
+// FBX_CXX_INC-NOT: "[[SYSROOT]]/include/c++/v1"
+// With only the multiarch copy (no generic dir at all) it is still found.
+// RUN: rm -rf %t.cxx/include/c++
+// RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t.cxx -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_CXX_INC %s
+// With only a generic libc++, the linux family finds none.
+// RUN: rm -rf %t.cxx && mkdir -p %t.cxx/include/c++/v1
+// RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t.cxx -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_CXX_NOINC %s
+// FBX_CXX_NOINC: "-cc1"
+// FBX_CXX_NOINC-NOT: c++/v1
+// The legacy family's search is unchanged: target dir, then the generic one.
+// RUN: rm -rf %t.cxx && mkdir -p %t.cxx/include/wasm32-wasip1/c++/v1 %t.cxx/include/c++/v1
+// RUN: %clangxx -### --target=wasm32-wasip1 --sysroot=%t.cxx -c %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=LEGACY_CXX_INC %s
+// LEGACY_CXX_INC: "-internal-isystem" "[[SYSROOT:[^"]+]]/include/wasm32-wasip1/c++/v1"
+// LEGACY_CXX_INC: "-internal-isystem" "[[SYSROOT]]/include/c++/v1"
+
+// Every module is linked with the fork transform (firebox#TZZ): after the link,
+// fbx-transform runs Asyncify and optimizes once, so the driver's own wasm-opt
+// does not run. A -static main also exports the globals the runtime reads to
+// capture its stack; a PIE's and a DSO's are the loader's.
+// RUN: mkdir -p %t/bin && touch %t/bin/fbx-transform && chmod +x %t/bin/fbx-transform
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -O2 %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_PIE %s
+// FBX_FORK_PIE: wasm-ld{{.*}}" "-pie" {{.*}} "-o" "a.out" "--keep-section=target_features"
+// FBX_FORK_PIE-NEXT: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "-g" "-o" "a.out"
+// FBX_FORK_PIE-NOT: wasm-opt
+// FBX_FORK_PIE-NOT: __stack_pointer
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -static %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_STATIC %s
+// FBX_FORK_STATIC: wasm-ld{{.*}}" "-static" {{.*}} "-o" "a.out" "--export-if-defined=__stack_pointer" "--export-if-defined=__stack_low" "--export-if-defined=__stack_high" "--export-if-defined=__data_end" "--export-if-defined=__heap_base" "--export-if-defined=__heap_end" "--keep-section=target_features"
+// FBX_FORK_STATIC-NEXT: fbx-transform" "a.out" "--asyncify"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -shared -s %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_SHARED %s
+// FBX_FORK_SHARED: wasm-ld{{.*}}" "--strip-all" {{.*}} "-shared" {{.*}} "-o" "a.out" "--keep-section=target_features"
+// FBX_FORK_SHARED-NEXT: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "--strip-target-features" "-o" "a.out"
+// RUN: %clang -### --target=wasm64-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_64 %s
+// FBX_FORK_64: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "--enable-memory64" "-g" "-o" "a.out"
+// -r makes no module, and a run that only asks wasm-ld its version writes none.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -r %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_NONE %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -Wl,--version %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_NONE %s
+// FBX_FORK_NONE: wasm-ld
+// FBX_FORK_NONE-NOT: fbx-transform
+// FBX_FORK_NONE-NOT: --keep-section=target_features
+// The legacy family is not transformed by the driver (its cc wrapper does it).
+// RUN: %clang -### --target=wasm32-wasip1-threads --sysroot=%t -B%t/bin %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_NONE %s
+// Without the tool, a link fails rather than make a program that cannot fork.
+// RUN: not %clang --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/nobin %s -o %t/out 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_MISSING %s
+// FBX_FORK_MISSING: error: fbx-transform not found: every Firebox Linux module is linked with the fork transform

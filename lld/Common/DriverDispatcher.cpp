@@ -81,9 +81,24 @@ static std::optional<bool> isPETarget(llvm::ArrayRef<const char *> args) {
 }
 
 static Flavor parseProgname(StringRef progname) {
+  // FIREBOX PATCH (firebox#H3V): on a wasm host, the system linker `ld` (and
+  // `ld.lld`) links the host's own object format, as ld on an ELF host links
+  // ELF: the wasm flavor, in its GNU-compatible dialect.
+  if ((progname == "ld" || progname == "ld.lld") &&
+      Triple(sys::getProcessTriple()).isWasm())
+    return Wasm;
+
   // Use GNU driver for "ld" by default.
   if (progname == "ld")
     return Gnu;
+
+  // FIREBOX PATCH (firebox#B43): a target-prefixed name whose target is a
+  // wasm architecture (wasm32-unknown-linux-muslfirebox-ld, the binutils
+  // `<triple>-ld` shape) names the wasm linker. The token scan below would
+  // pick the ELF driver from its "ld", which cannot read a wasm object.
+  if (progname.starts_with_insensitive("wasm32-") ||
+      progname.starts_with_insensitive("wasm64-"))
+    return Wasm;
 
   // Progname may be something like "lld-gnu". Parse it.
   SmallVector<StringRef, 3> v;

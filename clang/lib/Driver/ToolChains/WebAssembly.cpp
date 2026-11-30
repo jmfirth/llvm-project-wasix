@@ -105,6 +105,35 @@ static std::string fireboxLinuxStaticLibDir(StringRef SysRoot,
   return (SysRoot + "/lib/" + MultiarchTriple + "/static").str();
 }
 
+// Firebox Linux (firebox#TZZ): every module the driver links can fork, as on
+// Linux, where `cc foo.c && ./a.out` gives a program that can fork(), vfork()
+// and longjmp() out of a signal handler. The runtime captures a stack with
+// Asyncify, which must instrument each module whose frames may be live when
+// it does: a main, PIE or -static, and every -shared module, since a
+// dlopen'd extension may call fork() (python's _posixsubprocess). So after
+// the link the driver runs the same pass the legacy family's cc wrapper runs
+// (#PNT), Binaryen's Asyncify from `fbx-transform`, and optimizes once after
+// it, as Binaryen's documentation prescribes. The transform is part of the
+// link: when the tool is missing the link fails (the program could not fork,
+// and nothing would say so), and when it fails the driver's output is not a
+// program. A -r link makes no module, so it is not transformed.
+//
+// Not named here, on purpose: wasm-opt. A stock wasm-opt (Homebrew's is on
+// many PATHs) cannot instrument an exnref try_table, which every module of
+// this family that uses setjmp or C++ exceptions has.
+static bool fireboxLinuxForkTransform(const llvm::Triple &Triple,
+                                      const ArgList &Args) {
+  if (!Triple.isFireboxLinux() || Args.hasArg(options::OPT_r))
+    return false;
+  // A run that only asks the linker for its version writes no module.
+  for (const Arg *A :
+       Args.filtered(options::OPT_Wl_COMMA, options::OPT_Xlinker))
+    for (StringRef V : A->getValues())
+      if (V == "--version" || V == "-v" || V == "--help")
+        return false;
+  return true;
+}
+
 static bool isFireboxLinuxStatic(const ArgList &Args) {
   return Args.hasArg(options::OPT_static) &&
          !Args.hasArg(options::OPT_shared);
@@ -240,6 +269,8 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                      !IsRelocatable &&
                      Args.hasFlag(options::OPT_pie, options::OPT_no_pie,
                                   ToolChain.isPIEDefault(Args));
+  const bool ForkTransform =
+      fireboxLinuxForkTransform(ToolChain.getTriple(), Args);
   if (IsFireboxLinux) {
     if (IsPIE)
       CmdArgs.push_back("-pie");
@@ -257,6 +288,15 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
       CmdArgs.push_back("--table-base=3");
     if (Args.hasArg(options::OPT_rdynamic) && !IsShared)
       CmdArgs.push_back("--export-dynamic");
+    // A Linux DSO's undefined symbols are the loader's to resolve: ld.so
+    // binds them against the executable and the DSOs loaded before it, which
+    // is how every Python, Perl and Node extension finds its host's API.
+    // `-z defs` / `--no-undefined` is the opt-in to refuse them at link time;
+    // this precedes the user's inputs, so that -Wl spelling still wins
+    // (wasm-ld: the last of --unresolved-symbols, --no-undefined and
+    // -z defs/undefs wins, as in ELF lld). firebox#E2H.
+    if (IsShared)
+      CmdArgs.push_back("--unresolved-symbols=import-dynamic");
     // The module shape the Firebox loader runs (firebox#B16 L10), each one
     // MEASURED by its removal under `firebox run`. They precede the user's
     // inputs, so a -Wl spelling of the same option still wins.
@@ -298,6 +338,12 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
       // __stack_pointer): Linux's default 8 MiB, not wasm-ld's 64 KiB.
       CmdArgs.push_back("-z");
       CmdArgs.push_back("stack-size=8388608");
+      // A -static main defines the process's function table (a PIE imports
+      // env.__indirect_function_table, so the host already sees it), and the
+      // host reads it to call through a function pointer: call_dynamic checks
+      // the callee's wasm type there, and refuses every libffi ffi_call when
+      // the table is not exported. firebox#YR3.
+      CmdArgs.push_back("--export-table");
     }
   }
 
@@ -454,6 +500,25 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     }
   }
 
+  if (ForkTransform) {
+    // The fork transform optimizes the module once, after Asyncify; a
+    // wasm-opt run before it would optimize twice and drop the name section.
+    WasmOptPath = {};
+    // The globals the runtime reads to capture a -static main's stack (a
+    // PIE's are the loader's, and a DSO has none). They go only on a module
+    // the transform instruments: one that exports __stack_pointer without it
+    // gets far enough into fork() to leave a child holding its descriptors
+    // (packages/clang/cfg/fbx-fork-link.cfg).
+    if (IsStatic)
+      for (const char *Name : {"__stack_pointer", "__stack_low", "__stack_high",
+                               "__data_end", "__heap_base", "__heap_end"})
+        CmdArgs.push_back(
+            Args.MakeArgString(Twine("--export-if-defined=") + Name));
+    // The transform reads the module's features from this section, which
+    // --strip-all would remove; under -s the transform strips it after.
+    CmdArgs.push_back("--keep-section=target_features");
+  }
+
   if (!WasmOptPath.empty()) {
     CmdArgs.push_back("--keep-section=target_features");
   }
@@ -470,6 +535,45 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   C.addCommand(std::make_unique<Command>(JA, *this,
                                          ResponseFileSupport::AtFileCurCP(),
                                          Linker, CmdArgs, Inputs, Output));
+
+  if (ForkTransform) {
+    std::string Tool = ToolChain.GetProgramPath("fbx-transform");
+    // `-###` prints the link this run would make, found or not.
+    if (Tool == "fbx-transform" &&
+        !C.getArgs().hasArg(options::OPT__HASH_HASH_HASH)) {
+      DiagnosticsEngine &Diags = ToolChain.getDriver().getDiags();
+      Diags.Report(Diags.getCustomDiagID(
+          DiagnosticsEngine::Error,
+          "fbx-transform not found: every Firebox Linux module is linked "
+          "with the fork transform, so '%0' cannot be made to fork(); install "
+          "the fbx-transform package"))
+          << Output.getFilename();
+      return;
+    }
+    ArgStringList TArgs;
+    TArgs.push_back(Output.getFilename());
+    TArgs.push_back("--asyncify");
+    // Binaryen does not see a function's noinline, and LLVM has already
+    // inlined what it chose to, so a second inliner would make noinline
+    // functions vanish, as no Linux cc does (#PNT).
+    TArgs.push_back("--no-inline=*");
+    // -O2 after --asyncify: unoptimized, the output is 2.2-4.2 times the
+    // plain link's size and slower on every call (MEASURED, #PNT).
+    TArgs.push_back("-O2");
+    if (ToolChain.getTriple().isArch64Bit())
+      TArgs.push_back("--enable-memory64");
+    // Keep the name section and DWARF the link produced, as wasm-opt -g
+    // does, unless the link stripped them.
+    if (Args.hasArg(options::OPT_s))
+      TArgs.push_back("--strip-target-features");
+    else
+      TArgs.push_back("-g");
+    TArgs.push_back("-o");
+    TArgs.push_back(Output.getFilename());
+    C.addCommand(std::make_unique<Command>(
+        JA, *this, ResponseFileSupport::AtFileCurCP(), Args.MakeArgString(Tool),
+        TArgs, Inputs, Output));
+  }
 
   if (Arg *A = Args.getLastArg(options::OPT_O_Group)) {
     if (!WasmOptPath.empty()) {
@@ -901,6 +1005,22 @@ void WebAssembly::addLibCxxIncludePaths(
   const std::string MultiarchTriple =
       getMultiarchTriple(D, getTriple(), SysRoot);
   bool IsKnownOs = (getTriple().getOS() != llvm::Triple::UnknownOS);
+
+  // Firebox Linux's libc++ is the family's own, installed only under its
+  // multiarch directory: <sysroot>/include/<multiarch>/c++/v1 (firebox#2T7).
+  // The generic <sysroot>/include/c++ belongs to another family in-guest
+  // (--sysroot=/usr, where /usr/include/c++/v1 is the legacy family's
+  // libc++), so it is neither probed for the version nor searched: a header
+  // the linux libc++ lacks must fail to be found, not resolve to the legacy
+  // family's. The C headers' generic /usr/include is still searched
+  // (AddClangSystemIncludeArgs), because the Linux uapi lives there.
+  if (getTriple().isFireboxLinux()) {
+    std::string TargetLib = LibPath + "/" + MultiarchTriple;
+    std::string Version = detectLibcxxVersion(TargetLib);
+    if (!Version.empty())
+      addSystemInclude(DriverArgs, CC1Args, TargetLib + "/c++/" + Version);
+    return;
+  }
 
   std::string Version = detectLibcxxVersion(LibPath);
   if (Version.empty())

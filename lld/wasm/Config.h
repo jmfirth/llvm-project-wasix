@@ -131,6 +131,25 @@ struct Config {
   std::optional<std::vector<std::string>> features;
   std::optional<std::vector<std::string>> extraFeatures;
   llvm::SmallVector<uint8_t, 0> buildIdVector;
+
+  // FIREBOX PATCH (firebox#4AK): --version-script. Each definition is one
+  // version node; an anonymous script is a single unnamed node.
+  struct VersionPattern {
+    llvm::StringRef name;
+    bool isExternCpp;
+    bool hasWildcard;
+  };
+  struct VersionDefinition {
+    llvm::StringRef name;
+    llvm::SmallVector<VersionPattern, 0> globals;
+    llvm::SmallVector<VersionPattern, 0> locals;
+  };
+  llvm::SmallVector<VersionDefinition, 0> versionDefinitions;
+  bool undefinedVersion;
+  // FIREBOX PATCH (firebox#B43, #H3V): invoked as the Firebox Linux family's
+  // GNU-compatible linker (<arch>-unknown-linux-muslfirebox-ld, or ld/ld.lld
+  // on a wasm host).
+  bool gnuDialect = false;
 };
 
 // The Ctx object hold all other (non-configuration) global state.

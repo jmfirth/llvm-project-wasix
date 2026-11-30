@@ -142,7 +142,7 @@ protected:
       : name(name), file(f), symbolKind(k), referenced(!ctx.arg.gcSections),
         requiresGOT(false), isUsedInRegularObj(false), forceExport(false),
         forceImport(false), canInline(false), traced(false), isStub(false),
-        flags(flags) {}
+        nonWeakRef(false), flags(flags) {}
 
   StringRef name;
   InputFile *file;
@@ -184,6 +184,13 @@ public:
   // against them will produce address 0 (The table index representing
   // the null function pointer).
   bool isStub : 1;
+
+  // FIREBOX PATCH (firebox#4AK): true once a regular object (or -u/--export)
+  // has referenced this symbol with non-weak binding. ELF keeps that binding
+  // on the SharedSymbol a reference resolves to and --as-needed reads it; a
+  // wasm shared symbol carries the defining library's flags instead, so the
+  // reference's binding is recorded here.
+  bool nonWeakRef : 1;
 
   uint32_t flags;
 
@@ -582,6 +589,7 @@ T *replaceSymbol(Symbol *s, ArgT &&... arg) {
   s2->canInline = symCopy.canInline;
   s2->traced = symCopy.traced;
   s2->referenced = symCopy.referenced;
+  s2->nonWeakRef = symCopy.nonWeakRef;
 
   // Print out a log message if --trace-symbol was specified.
   // This is for debugging.

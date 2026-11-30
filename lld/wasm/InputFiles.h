@@ -162,6 +162,12 @@ public:
   // filename, which is exactly upstream's behavior for every other module.
   StringRef neededName() const;
 
+  // FIREBOX PATCH (firebox#4AK): whether the output records this library in
+  // its dylink.0 NEEDED. False for a library given under --as-needed until a
+  // live, non-weak reference from a regular object binds to one of its
+  // symbols (ELF lld's SharedFile::isNeeded, set the same way).
+  bool isNeeded = true;
+
   static bool classof(const InputFile *f) { return f->kind() == SharedKind; }
 };
 

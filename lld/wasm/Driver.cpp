@@ -22,11 +22,14 @@
 #include "lld/Common/Strings.h"
 #include "lld/Common/Version.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/Demangle/Demangle.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/GlobPattern.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
@@ -36,6 +39,7 @@
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/TargetParser/Host.h"
 #include <map>
+#include "llvm/TargetParser/Triple.h"
 #include <optional>
 #include <set>
 
@@ -115,6 +119,11 @@ private:
 
   // True if we are in --start-lib and --end-lib.
   bool inLib = false;
+
+  // FIREBOX PATCH (firebox#4AK): true between --as-needed and
+  // --no-as-needed. Positional, as in GNU ld: it applies to the shared
+  // libraries that follow it on the command line.
+  bool asNeeded = false;
 
   std::vector<InputFile *> files;
 };
@@ -852,6 +861,8 @@ void LinkerDriver::addFile(StringRef path) {
       error("attempted static link of dynamic object " + path);
       break;
     }
+    if (auto *so = dyn_cast<SharedFile>(obj))
+      so->isNeeded = !asNeeded; // FIREBOX PATCH (firebox#4AK)
     files.push_back(obj);
     break;
   }
@@ -939,6 +950,12 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
         error("stray --end-lib");
       inLib = false;
       break;
+    case OPT_as_needed: // FIREBOX PATCH (firebox#4AK)
+      asNeeded = true;
+      break;
+    case OPT_no_as_needed:
+      asNeeded = false;
+      break;
     }
   }
   if (files.empty() && errorCount() == 0)
@@ -994,18 +1011,52 @@ static UnresolvedPolicy getUnresolvedSymbolPolicy(opt::InputArgList &args) {
                                      ? UnresolvedPolicy::ReportError
                                      : UnresolvedPolicy::Warn;
 
-  if (auto *arg = args.getLastArg(OPT_unresolved_symbols)) {
-    StringRef s = arg->getValue();
-    if (s == "ignore-all")
-      return UnresolvedPolicy::Ignore;
-    if (s == "import-dynamic")
-      return UnresolvedPolicy::ImportDynamic;
-    if (s == "report-all")
-      return errorOrWarn;
-    error("unknown --unresolved-symbols value: " + s);
+  // FIREBOX PATCH (firebox#E2H, #4AK): --no-undefined and -z defs are GNU
+  // ld's spellings of report-all, and -z undefs of leaving undefined symbols
+  // to the loader (import-dynamic, which is what an ELF output does with
+  // them). As in ELF lld, all of them and --unresolved-symbols are one
+  // setting and the last one on the command line wins, so a Linux build's
+  // `-Wl,-z,defs` overrides a compiler driver's -shared default of
+  // import-dynamic, which the driver places before the user's arguments.
+  //
+  // FIREBOX PATCH (firebox#H3V): in the family's GNU dialect, -shared leaves
+  // undefined symbols to the loader by default, as GNU ld and ELF lld do
+  // (only -z defs / --no-undefined refuse them), so a bare `ld -shared`
+  // links what `cc -shared` links.
+  UnresolvedPolicy policy = ctx.arg.gnuDialect && args.hasArg(OPT_shared)
+                                ? UnresolvedPolicy::ImportDynamic
+                                : errorOrWarn;
+  for (opt::Arg *arg : args) {
+    switch (arg->getOption().getID()) {
+    case OPT_unresolved_symbols: {
+      StringRef s = arg->getValue();
+      if (s == "ignore-all")
+        policy = UnresolvedPolicy::Ignore;
+      else if (s == "import-dynamic")
+        policy = UnresolvedPolicy::ImportDynamic;
+      else if (s == "report-all")
+        policy = errorOrWarn;
+      else
+        error("unknown --unresolved-symbols value: " + s);
+      break;
+    }
+    case OPT_no_undefined:
+      policy = errorOrWarn;
+      break;
+    case OPT_z: {
+      StringRef v = arg->getValue();
+      if (v == "defs")
+        policy = errorOrWarn;
+      else if (v == "undefs")
+        policy = UnresolvedPolicy::ImportDynamic;
+      else
+        break;
+      arg->claim();
+      break;
+    }
+    }
   }
-
-  return errorOrWarn;
+  return policy;
 }
 
 // Parse --build-id or --build-id=<style>. We handle "tree" as a
@@ -1035,6 +1086,239 @@ getBuildId(opt::InputArgList &args) {
   return {BuildIdKind::None, {}};
 }
 
+// FIREBOX PATCH (firebox#4AK): GNU ld version scripts (--version-script).
+//
+// What a version script means on wasm. A script does two things on ELF: it
+// sets which defined symbols the output exports (`global:` keeps a symbol in
+// the dynamic symbol table, `local:` takes it out), and it tags each exported
+// symbol with a version node (VERS_1.0 { ... }). The first has an exact wasm
+// meaning, and wasm-ld implements it: a symbol a script makes local is hidden,
+// so the module does not export it and its own references to it bind locally,
+// as ELF's do. The second has no wasm equivalent: dylink.0 has no version
+// tables, and the Firebox loader binds imports by name. Version node names (and
+// their parent lists) are therefore parsed and dropped. Lookup by name is what
+// ELF gives an unversioned reference, so a program binds the same definitions
+// it would on Linux; what is lost is ld.so's load-time check that the library
+// provides the version a program was linked against. What cannot be honored is
+// a library that defines one name at SEVERAL versions (`foo@V1` and `foo@@V2`,
+// from .symver or an asm label): wasm has one export per name, so a defined
+// symbol named for a version in the script is an error, not a guess.
+//
+// The grammar and the precedence are ELF lld's (ELF/ScriptParser.cpp and
+// SymbolTable::scanVersionScript): exact names first, then wildcards with the
+// last version node winning, then `*`, lowest.
+namespace {
+class VersionScriptParser {
+public:
+  VersionScriptParser(MemoryBufferRef mb) : mb(mb), s(mb.getBuffer()) {}
+  void parse();
+
+private:
+  StringRef next();
+  StringRef peek();
+  bool consume(StringRef tok);
+  void expect(StringRef tok);
+  void setError(const Twine &msg);
+  bool atEOF();
+  void readSymbols(Config::VersionDefinition &def);
+  void readExtern(SmallVectorImpl<Config::VersionPattern> &out);
+  Config::VersionPattern makePattern(StringRef tok, bool isExternCpp);
+
+  MemoryBufferRef mb;
+  StringRef s;
+  StringRef peeked;
+  bool havePeeked = false;
+  bool failed = false;
+};
+} // namespace
+
+void VersionScriptParser::setError(const Twine &msg) {
+  if (failed)
+    return;
+  failed = true;
+  size_t line = StringRef(mb.getBufferStart(), s.data() - mb.getBufferStart())
+                    .count('\n');
+  error(mb.getBufferIdentifier() + ":" + Twine(line + 1) + ": " + msg);
+}
+
+bool VersionScriptParser::atEOF() { return failed || peek().empty(); }
+
+StringRef VersionScriptParser::peek() {
+  if (havePeeked)
+    return peeked;
+  havePeeked = true;
+  peeked = "";
+  for (;;) {
+    if (s.starts_with("/*")) {
+      size_t e = s.find("*/", 2);
+      if (e == StringRef::npos) {
+        setError("unclosed comment in a version script");
+        s = "";
+        return peeked;
+      }
+      s = s.substr(e + 2);
+      continue;
+    }
+    if (s.starts_with("#")) {
+      size_t e = s.find('\n');
+      s = e == StringRef::npos ? StringRef() : s.substr(e + 1);
+      continue;
+    }
+    StringRef t = s.ltrim();
+    if (t.size() == s.size())
+      break;
+    s = t;
+  }
+  if (s.empty())
+    return peeked;
+  // A quoted token keeps its quotes: quoted patterns are literal, not globs.
+  if (s.starts_with("\"")) {
+    size_t e = s.find('"', 1);
+    if (e == StringRef::npos) {
+      setError("unclosed quote");
+      s = "";
+      return peeked;
+    }
+    peeked = s.take_front(e + 1);
+    s = s.substr(e + 1);
+    return peeked;
+  }
+  // ELF lld's VersionNode token: `:` ends a token unless it is a C++ `::`.
+  static constexpr StringRef chars =
+      "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+      "0123456789_.$/\\~=+[]*?-!^";
+  size_t pos = 0;
+  while (pos != s.size()) {
+    if (s[pos] == ':') {
+      if (pos + 1 != s.size() && s[pos + 1] == ':') {
+        pos += 2;
+        continue;
+      }
+      break;
+    }
+    if (!chars.contains(s[pos]))
+      break;
+    ++pos;
+  }
+  if (pos == 0)
+    pos = 1;
+  peeked = s.take_front(pos);
+  s = s.substr(pos);
+  return peeked;
+}
+
+StringRef VersionScriptParser::next() {
+  StringRef tok = peek();
+  havePeeked = false;
+  return tok;
+}
+
+bool VersionScriptParser::consume(StringRef tok) {
+  if (failed || peek() != tok)
+    return false;
+  next();
+  return true;
+}
+
+void VersionScriptParser::expect(StringRef tok) {
+  if (failed)
+    return;
+  StringRef got = next();
+  if (got != tok)
+    setError(tok + " expected, but got " + (got.empty() ? "EOF" : got));
+}
+
+Config::VersionPattern VersionScriptParser::makePattern(StringRef tok,
+                                                        bool isExternCpp) {
+  bool quoted = tok.size() >= 2 && tok.starts_with("\"") && tok.ends_with("\"");
+  StringRef name = quoted ? tok.substr(1, tok.size() - 2) : tok;
+  return {saver().save(name), isExternCpp,
+          !quoted && name.find_first_of("?*[") != StringRef::npos};
+}
+
+// extern "C++" { ns::*; "f(int)"; };  (the last `;` inside is optional)
+void VersionScriptParser::readExtern(
+    SmallVectorImpl<Config::VersionPattern> &out) {
+  StringRef lang = next();
+  bool isCxx = lang == "\"C++\"";
+  if (!isCxx && lang != "\"C\"") {
+    setError("unknown language in extern: " + lang);
+    return;
+  }
+  expect("{");
+  while (!atEOF()) {
+    if (consume("}"))
+      return;
+    out.push_back(makePattern(next(), isCxx));
+    if (consume("}"))
+      return;
+    expect(";");
+  }
+  setError("unexpected EOF in extern block");
+}
+
+// Reads the patterns of one node, through its closing `}`.
+void VersionScriptParser::readSymbols(Config::VersionDefinition &def) {
+  SmallVectorImpl<Config::VersionPattern> *v = &def.globals;
+  while (!atEOF()) {
+    if (consume("}"))
+      return;
+    StringRef tok = next();
+    if (tok == "extern") {
+      readExtern(*v);
+    } else {
+      if (tok == "local" && consume(":")) {
+        v = &def.locals;
+        continue;
+      }
+      if (tok == "global" && consume(":")) {
+        v = &def.globals;
+        continue;
+      }
+      v->push_back(makePattern(tok, false));
+    }
+    expect(";");
+  }
+  setError("unexpected EOF in version node");
+}
+
+void VersionScriptParser::parse() {
+  if (consume("{")) {
+    // Anonymous: visibility only, no version node.
+    Config::VersionDefinition def;
+    readSymbols(def);
+    expect(";");
+    ctx.arg.versionDefinitions.push_back(std::move(def));
+  } else {
+    if (atEOF())
+      setError("unexpected EOF");
+    while (!atEOF() && peek() != "}") {
+      StringRef name = next();
+      if (name == "{") {
+        setError("anonymous version definition is used in combination with "
+                 "other version definitions");
+        return;
+      }
+      expect("{");
+      Config::VersionDefinition def;
+      def.name = saver().save(name);
+      readSymbols(def);
+      ctx.arg.versionDefinitions.push_back(std::move(def));
+      // An optional parent node name: a hint to readers, ignored by ELF's
+      // runtime and by lld, and so here.
+      if (next() != ";")
+        expect(";");
+    }
+  }
+  if (!failed && !peek().empty())
+    setError("EOF expected, but got " + peek());
+}
+
+static void readVersionScript(StringRef path) {
+  if (std::optional<MemoryBufferRef> buf = readFile(path))
+    VersionScriptParser(*buf).parse();
+}
+
 // Initializes Config members by the command line options.
 static void readConfigs(opt::InputArgList &args) {
   ctx.arg.allowMultipleDefinition =
@@ -1049,6 +1333,14 @@ static void readConfigs(opt::InputArgList &args) {
   ctx.arg.disableVerify = args.hasArg(OPT_disable_verify);
   ctx.arg.emitRelocs = args.hasArg(OPT_emit_relocs);
   ctx.arg.experimentalPic = args.hasArg(OPT_experimental_pic);
+  // FIREBOX PATCH (firebox#H3V): dynamic linking is the family's model, not
+  // an experiment, and every process has one shared memory that each module
+  // imports (the driver passes both for every link it makes; a bare `ld`
+  // gets them here). An object built without atomics cannot share it, and
+  // the link says so.
+  bool gnuShared = ctx.arg.gnuDialect && args.hasArg(OPT_shared);
+  if (gnuShared)
+    ctx.arg.experimentalPic = true;
   ctx.arg.entry = getEntry(args);
   ctx.arg.exportAll = args.hasArg(OPT_export_all);
   ctx.arg.exportTable = args.hasArg(OPT_export_table);
@@ -1071,7 +1363,7 @@ static void readConfigs(opt::InputArgList &args) {
     ctx.arg.memoryExport = memoryName;
   }
 
-  ctx.arg.sharedMemory = args.hasArg(OPT_shared_memory);
+  ctx.arg.sharedMemory = args.hasArg(OPT_shared_memory) || gnuShared;
   ctx.arg.soName = args.getLastArgValue(OPT_soname);
   ctx.arg.importTable = args.hasArg(OPT_import_table);
   ctx.arg.importUndefined = args.hasArg(OPT_import_undefined);
@@ -1140,6 +1432,44 @@ static void readConfigs(opt::InputArgList &args) {
           "--thinlto-index-only=");
   }
   ctx.arg.unresolvedSymbols = getUnresolvedSymbolPolicy(args);
+
+  // FIREBOX PATCH (firebox#4AK): GNU ld options with no wasm effect, which
+  // are accepted only where GNU ld accepts them.
+  //   --hash-style: ELF's symbol hash table (.hash / .gnu.hash); the loader
+  //     binds wasm exports by name, so there is no table to style.
+  //   --enable-new-dtags: DT_RUNPATH rather than DT_RPATH. dylink.0 has one
+  //     runtime path, which the loader searches after LD_LIBRARY_PATH and for
+  //     the importing module only, which is DT_RUNPATH, so this is already so.
+  //     --disable-new-dtags (DT_RPATH's search order) is not offered.
+  //   --allow-shlib-undefined: wasm-ld never checks the undefined references
+  //     of the shared libraries it links against; the loader binds them.
+  //     --no-allow-shlib-undefined asks for that check, which wasm-ld does not
+  //     have, so it is refused rather than accepted and ignored.
+  for (auto *arg : args.filtered(OPT_hash_style)) {
+    StringRef v = arg->getValue();
+    if (v != "sysv" && v != "gnu" && v != "both")
+      error("unknown --hash-style: " + v);
+  }
+  if (args.hasArg(OPT_no_allow_shlib_undefined))
+    error("--no-allow-shlib-undefined is not supported: wasm-ld does not "
+          "check the undefined symbols of shared libraries");
+  // FIREBOX PATCH (firebox#H3V): --auxiliary / -f NAME makes an ELF shared
+  // object an auxiliary filter of NAME (DT_AUXILIARY): ld.so prefers NAME's
+  // definitions when NAME loads, and ignores the entry when it does not.
+  // dylink.0 has no filters, so the entry is dropped, which is the Linux
+  // outcome whenever NAME is not a library (perl's Configure hands a bare
+  // `ld` -fstack-protector-strong, which GNU ld reads as `-f
+  // stack-protector-strong`); the warning says so for the other case.
+  for (auto *arg : args.filtered(OPT_auxiliary))
+    warn("--auxiliary " + StringRef(arg->getValue()) +
+         " ignored: a wasm module has no auxiliary filters");
+
+  // FIREBOX PATCH (firebox#4AK): GNU ld permits a version script to name a
+  // symbol nothing defines; ELF lld's --no-undefined-version refuses it.
+  ctx.arg.undefinedVersion =
+      args.hasFlag(OPT_undefined_version, OPT_no_undefined_version, true);
+  for (auto *arg : args.filtered(OPT_version_script))
+    readVersionScript(arg->getValue());
   ctx.arg.whyExtract = args.getLastArgValue(OPT_why_extract);
   errorHandler().verbose = args.hasArg(OPT_verbose);
   LLVM_DEBUG(errorHandler().verbose = true);
@@ -1178,6 +1508,24 @@ static void readConfigs(opt::InputArgList &args) {
       ctx.arg.is64 = true;
     else
       error("invalid target architecture: " + s);
+  }
+
+  // FIREBOX PATCH (firebox#H3V): as the Linux family's system linker, `ld`
+  // searches GNU ld's default directories after every -L, as GNU ld does
+  // from its emulation script's SEARCH_DIR("=...") entries: a bare
+  // `ld -shared ... -lm` (perl's XS links) finds the family's libm. They are
+  // the family's multiarch directories of the width being linked (a wasm64
+  // link needs -mwasm64, so the width is known here), under --sysroot, and
+  // nothing else: /usr/lib itself holds the legacy family's libraries, which
+  // the loader would refuse in a linux process. The driver passes its own
+  // -L, which comes first.
+  if (ctx.arg.gnuDialect) {
+    StringRef root = args.getLastArgValue(OPT_sysroot);
+    StringRef multiarch = ctx.arg.is64.value_or(false)
+                              ? "wasm64-linux-muslfirebox"
+                              : "wasm32-linux-muslfirebox";
+    for (StringRef dir : {"/usr/local/lib/", "/lib/", "/usr/lib/"})
+      ctx.arg.searchPaths.push_back(saver().save(root + dir + multiarch));
   }
 
   // --threads= takes a positive integer and provides the default value for
@@ -1306,6 +1654,12 @@ static void checkOptions(opt::InputArgList &args) {
       error("-r and --shared-memory may not be used together");
     if (ctx.arg.globalBase)
       error("-r and --global-base may not by used together");
+    // FIREBOX PATCH (firebox#4AK): both decide what an output module
+    // exports, which a relocatable output does not yet have.
+    if (args.hasArg(OPT_version_script))
+      error("-r and --version-script may not be used together");
+    if (args.hasArg(OPT_exclude_libs))
+      error("-r and --exclude-libs may not be used together");
   }
 
   // To begin to prepare for Module Linking-style shared libraries, start
@@ -1359,6 +1713,9 @@ static Symbol *handleUndefined(StringRef name, const char *option) {
   // Since symbol S may not be used inside the program, LTO may
   // eliminate it. Mark the symbol as "used" to prevent it.
   sym->isUsedInRegularObj = true;
+  // FIREBOX PATCH (firebox#4AK): as an ELF -u does, a forced reference
+  // makes the shared library that defines the symbol needed (--as-needed).
+  sym->nonWeakRef = true;
 
   if (auto *lazySym = dyn_cast<LazySymbol>(sym)) {
     lazySym->extract();
@@ -1778,9 +2135,206 @@ static void splitSections() {
   });
 }
 
+// FIREBOX PATCH (firebox#4AK): --exclude-libs, ELF lld's excludeLibs. The
+// symbols that members of the named archives define are not exported (they
+// are hidden, as a version script's `local:` makes a symbol), unless a version
+// script assigns them to a version node. "ALL" names every archive. Collected
+// before LTO, while a bitcode member still owns its symbols, and applied after
+// it (applyExcludeLibs), when LTO has replaced those symbols in place.
+static SmallVector<Symbol *, 0> collectExcludedLibSymbols(
+    opt::InputArgList &args) {
+  SmallVector<Symbol *, 0> ret;
+  DenseSet<StringRef> libs;
+  for (auto *arg : args.filtered(OPT_exclude_libs)) {
+    // Names are delimited by commas or colons.
+    StringRef rest = arg->getValue();
+    for (;;) {
+      size_t pos = rest.find_first_of(",:");
+      libs.insert(rest.substr(0, pos));
+      if (pos == StringRef::npos)
+        break;
+      rest = rest.substr(pos + 1);
+    }
+  }
+  if (libs.empty())
+    return ret;
+  bool all = libs.count("ALL");
+  auto visit = [&](InputFile *file) {
+    if (file->archiveName.empty() ||
+        !(all || libs.count(path::filename(file->archiveName))))
+      return;
+    for (Symbol *sym : file->getSymbols())
+      if (sym && sym->isDefined() && !sym->isLocal() && sym->getFile() == file)
+        ret.push_back(sym);
+  };
+  for (ObjFile *file : ctx.objectFiles)
+    visit(file);
+  for (BitcodeFile *file : ctx.bitcodeFiles)
+    visit(file);
+  return ret;
+}
+
+// Applies the version scripts (see VersionScriptParser for what that means on
+// wasm), after --exclude-libs, which they can override.
+static void scanVersionScript(ArrayRef<Symbol *> excluded) {
+  for (Symbol *sym : excluded)
+    if (sym->isDefined())
+      sym->setHidden(true);
+  auto &defs = ctx.arg.versionDefinitions;
+  if (defs.empty())
+    return;
+
+  StringSet<> versionNames;
+  for (const Config::VersionDefinition &def : defs)
+    if (!def.name.empty())
+      versionNames.insert(def.name);
+
+  SmallVector<Symbol *, 0> syms;
+  for (Symbol *sym : symtab->symbols()) {
+    if (!sym->isDefined() || sym->isShared() || sym->isLocal() ||
+        !sym->getFile())
+      continue;
+    StringRef name = sym->getName();
+    size_t at = name.find('@');
+    if (at != StringRef::npos) {
+      StringRef ver = name.substr(at + 1);
+      ver.consume_front("@");
+      if (versionNames.count(ver)) {
+        error(toString(sym->getFile()) + ": " + name +
+              " defines a symbol at version " + ver +
+              ", but wasm has no symbol versioning: a module exports one "
+              "definition per name");
+        continue;
+      }
+    }
+    syms.push_back(sym);
+  }
+
+  std::vector<std::string> demangled;
+  auto getDemangled = [&](size_t i) -> StringRef {
+    if (demangled.empty()) {
+      demangled.reserve(syms.size());
+      for (Symbol *sym : syms)
+        demangled.push_back(llvm::demangle(sym->getName()));
+    }
+    return demangled[i];
+  };
+  auto findMatches = [&](const Config::VersionPattern &pat) {
+    SmallVector<Symbol *, 0> ret;
+    std::optional<GlobPattern> glob;
+    if (pat.hasWildcard) {
+      Expected<GlobPattern> g = GlobPattern::create(pat.name);
+      if (!g) {
+        error("invalid version script pattern '" + pat.name +
+              "': " + toString(g.takeError()));
+        return ret;
+      }
+      glob = std::move(*g);
+    }
+    for (size_t i = 0; i < syms.size(); ++i) {
+      StringRef name = pat.isExternCpp ? getDemangled(i) : syms[i]->getName();
+      if (glob ? glob->match(name) : name == pat.name)
+        ret.push_back(syms[i]);
+    }
+    return ret;
+  };
+
+  // A version node index, or -1 for local.
+  DenseMap<Symbol *, int> assigned;
+  auto describe = [&](int id) -> std::string {
+    if (id < 0)
+      return "local";
+    if (defs[id].name.empty())
+      return "global";
+    return ("version '" + defs[id].name + "'").str();
+  };
+  // First, exact names: the first assignment stands, as in ELF lld.
+  auto assignExact = [&](const Config::VersionPattern &pat, int id) {
+    SmallVector<Symbol *, 0> found = findMatches(pat);
+    if (found.empty() && !ctx.arg.undefinedVersion)
+      error("version script assignment of '" + describe(id) + "' to symbol '" +
+            pat.name + "' failed: symbol not defined");
+    for (Symbol *sym : found) {
+      auto [it, inserted] = assigned.try_emplace(sym, id);
+      if (!inserted && it->second != id)
+        warn("attempt to reassign symbol '" + pat.name + "' of " +
+             describe(it->second) + " to " + describe(id));
+    }
+  };
+  for (size_t d = 0; d < defs.size(); ++d) {
+    for (const Config::VersionPattern &pat : defs[d].globals)
+      if (!pat.hasWildcard)
+        assignExact(pat, d);
+    for (const Config::VersionPattern &pat : defs[d].locals)
+      if (!pat.hasWildcard)
+        assignExact(pat, -1);
+  }
+  // Then wildcards other than `*`, the last version node first; then `*`,
+  // which GNU ld ranks below every other pattern.
+  auto assignWildcard = [&](const Config::VersionPattern &pat, int id) {
+    for (Symbol *sym : findMatches(pat))
+      assigned.try_emplace(sym, id);
+  };
+  for (bool asterisk : {false, true}) {
+    bool globalStar = false, localStar = false;
+    for (int d = defs.size() - 1; d >= 0; --d) {
+      for (const Config::VersionPattern &pat : defs[d].globals)
+        if (pat.hasWildcard && (pat.name == "*") == asterisk) {
+          globalStar |= asterisk;
+          assignWildcard(pat, d);
+        }
+      for (const Config::VersionPattern &pat : defs[d].locals)
+        if (pat.hasWildcard && (pat.name == "*") == asterisk) {
+          localStar |= asterisk;
+          assignWildcard(pat, -1);
+        }
+    }
+    if (globalStar && localStar)
+      warn("wildcard pattern '*' is used for both 'local' and 'global' scopes "
+           "in version script");
+  }
+
+  DenseSet<Symbol *> wasExcluded(excluded.begin(), excluded.end());
+  for (auto [sym, id] : assigned) {
+    if (id < 0)
+      sym->setHidden(true);
+    else if (wasExcluded.count(sym))
+      sym->setHidden(false);
+  }
+}
+
+// FIREBOX PATCH (firebox#4AK): --as-needed. A library given under it is
+// recorded in NEEDED only if a live, non-weak reference from a regular object
+// binds to one of its symbols (ELF lld's markLive), or a -u names one: ELF
+// makes -u a liveness root, which wasm-ld's markLive does not.
+static void markNeededSharedFiles(opt::InputArgList &args) {
+  for (Symbol *sym : symtab->symbols())
+    if (sym->isShared() && sym->nonWeakRef && sym->isLive())
+      cast<SharedFile>(sym->getFile())->isNeeded = true;
+  for (auto *arg : args.filtered(OPT_undefined))
+    if (Symbol *sym = symtab->find(arg->getValue()))
+      if (sym->isShared())
+        cast<SharedFile>(sym->getFile())->isNeeded = true;
+}
+
 static bool isKnownZFlag(StringRef s) {
   // For now, we only support a very limited set of -z flags
-  return s.starts_with("stack-size=") || s.starts_with("muldefs");
+  if (s.starts_with("stack-size=") || s.starts_with("muldefs"))
+    return true;
+  // FIREBOX PATCH (firebox#4AK, #E2H): GNU ld keywords Linux builds pass.
+  // defs and undefs are implemented (getUnresolvedSymbolPolicy). The rest
+  // ask for a property every wasm module already has, so accepting them
+  // changes nothing:
+  //   nodelete     never unload at dlclose: neither family's dlclose unloads
+  //                (musl's src/ldso/dlclose.c only validates the handle).
+  //   now          bind every symbol at load: the loader resolves all
+  //                imports when it instantiates a module; there is no lazy
+  //                binding.
+  //   noexecstack  a non-executable stack: wasm never executes memory.
+  // A keyword that would ask for something wasm cannot provide (lazy,
+  // execstack, relro's read-only relocated data) stays unknown and warns.
+  return s == "defs" || s == "undefs" || s == "nodelete" || s == "now" ||
+         s == "noexecstack";
 }
 
 // Report a warning for an unknown -z option.
@@ -1813,18 +2367,48 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   refuseLegacySysroot.reset();
   if (auto *arg = args.getLastArg(OPT_firebox_refuse_legacy_members))
     refuseLegacySysroot = std::string(arg->getValue());
+  // FIREBOX PATCH (firebox#B43): the Firebox Linux family's linker is
+  // invoked as <arch>-unknown-linux-muslfirebox-ld (the binutils `<triple>-ld`
+  // a Linux cross toolchain has, which `cc -print-prog-name=ld` finds next to
+  // the driver), and under that name it identifies itself as ELF lld does: a
+  // GNU-compatible linker that builds shared libraries. Libtool decides both
+  // from text alone, `ld -v` matching /GNU/ and `ld --help` matching
+  // /: supported targets:.* elf/, and without them builds every library
+  // static-only. Both claims are true of this family's dialect: it takes GNU
+  // ld's shared-library options (-shared, -soname, -rpath, --version-script,
+  // --as-needed, -z defs, --whole-archive). Under any other name the output is
+  // unchanged, so the legacy family's libtool probes keep their answers.
+  //
+  // FIREBOX PATCH (firebox#H3V): on a wasm host (in-guest), `ld` and `ld.lld`
+  // are the system linker, which on Linux is the GNU dialect of the native
+  // object format; DriverDispatcher routes both names here on a wasm host. A
+  // Linux build that calls bare `ld` (perl's Configure does, for a non-ELF
+  // a.out) gets the same linker as <arch>-unknown-linux-muslfirebox-ld.
+  StringRef progName = args::getFilenameWithoutExe(argsArr[0]);
+  bool gnuIdentity =
+      progName.contains("-linux-muslfirebox") ||
+      ((progName == "ld" || progName == "ld.lld") &&
+       Triple(sys::getProcessTriple()).isWasm());
+  ctx.arg.gnuDialect = gnuIdentity;
 
   // Handle --help
   if (args.hasArg(OPT_help)) {
     parser.printHelp(errHandler.outs(),
                      (std::string(argsArr[0]) + " [options] file...").c_str(),
                      "LLVM Linker", false);
+    if (gnuIdentity)
+      errHandler.outs() << progName
+                        << ": supported targets: wasm32 wasm64 (shared "
+                           "objects in the elf model: -shared, -soname, "
+                           "NEEDED)\n";
     return;
   }
 
   // Handle -v or -version.
   if (args.hasArg(OPT_v) || args.hasArg(OPT_version))
-    errHandler.outs() << getLLDVersion() << "\n";
+    errHandler.outs() << getLLDVersion()
+                      << (gnuIdentity ? " (compatible with GNU linkers)" : "")
+                      << "\n";
 
   // Handle --reproduce
   if (const char *path = getReproduceOption(args)) {
@@ -1884,6 +2468,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   for (auto *arg : args.filtered(OPT_export_if_defined))
     ctx.arg.exportedSymbols.insert(arg->getValue());
+  // FIREBOX PATCH (firebox#H3V): a module's TLS and relocation entry points,
+  // which the Firebox loader calls; the muslfirebox driver passes the same
+  // list as --export-if-defined (#B16 L10) for the links it makes.
+  if (ctx.arg.gnuDialect && ctx.arg.shared)
+    for (const char *name :
+         {"__tls_size", "__tls_align", "__tls_base", "__wasm_init_tls",
+          "__wasm_apply_tls_relocs", "__wasm_apply_data_relocs"})
+      ctx.arg.exportedSymbols.insert(name);
 
   for (auto *arg : args.filtered(OPT_export)) {
     ctx.arg.exportedSymbols.insert(arg->getValue());
@@ -1965,6 +2557,11 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (errorCount())
     return;
 
+  // FIREBOX PATCH (firebox#4AK): see collectExcludedLibSymbols.
+  SmallVector<Symbol *, 0> excludedLibSymbols;
+  if (!ctx.arg.relocatable)
+    excludedLibSymbols = collectExcludedLibSymbols(args);
+
   // We process the stub libraries once beofore LTO to ensure that any possible
   // required exports are preserved by the LTO process.
   processStubLibrariesPreLTO();
@@ -2009,6 +2606,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (!wrapped.empty())
     wrapSymbols(wrapped);
 
+  // FIREBOX PATCH (firebox#4AK): what the output exports, before the
+  // exports become GC roots (markLive).
+  if (!ctx.arg.relocatable)
+    scanVersionScript(excludedLibSymbols);
+  if (errorCount())
+    return;
+
   for (auto &iter : ctx.arg.exportedSymbols) {
     Symbol *sym = symtab->find(iter.first());
     if (sym && sym->isDefined())
@@ -2040,6 +2644,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Do size optimizations: garbage collection
   markLive();
+
+  // FIREBOX PATCH (firebox#4AK): which --as-needed libraries were used.
+  markNeededSharedFiles(args);
 
   // Provide the indirect function table if needed.
   ctx.sym.indirectFunctionTable =

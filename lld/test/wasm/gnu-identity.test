@@ -27,10 +27,13 @@
 # RUN: %t/wasm32-wasip1-ld --help | FileCheck %s --check-prefix=PLAINHELP
 # PLAINHELP-NOT: supported targets
 
-## The prefixed name links wasm.
+## The prefixed name links wasm. (-no-pie: the dialect's default executable
+## is a PIE sharing the process's memory, gnu-dialect-link.s; the fork
+## transform it runs after every link is a no-op stand-in here.)
+# RUN: printf '#!/bin/sh\nexit 0\n' > %t/fbx-transform && chmod +x %t/fbx-transform
 # RUN: echo '.globl _start; _start: .functype _start () -> (); end_function' \
 # RUN:   | llvm-mc -filetype=obj -triple=wasm32-unknown-unknown - -o %t/a.o
-# RUN: %t/wasm32-unknown-linux-muslfirebox-ld %t/a.o -o %t/a.wasm
+# RUN: %t/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/a.o -o %t/a.wasm
 # RUN: obj2yaml %t/a.wasm | FileCheck %s --check-prefix=WASM
 # WASM: FileHeader:
 # WASM:   Version: 0x1

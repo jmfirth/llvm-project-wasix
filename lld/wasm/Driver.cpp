@@ -24,7 +24,10 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Demangle/Demangle.h"
+#include "llvm/Object/Archive.h"
+#include "llvm/Object/Wasm.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
@@ -32,6 +35,8 @@
 #include "llvm/Support/GlobPattern.h"
 #include "llvm/Support/Parallel.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Program.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/RandomNumberGenerator.h"
 #include "llvm/Support/SHA256.h"
@@ -907,8 +912,28 @@ static std::optional<std::string> searchLibrary(StringRef name) {
   return searchLibraryBaseName(name);
 }
 
+// FIREBOX PATCH (firebox#25T): the Linux family's libc provider, under the
+// name its modules record in NEEDED (the ld-musl-<arch>.so.1 analogue).
+static StringRef gnuDialectLibcProvider() {
+  return ctx.arg.is64.value_or(false) ? "libc.musl-wasm64.so.1"
+                                      : "libc.musl-wasm32.so.1";
+}
+
 // Add a given library by searching it from input search paths.
 void LinkerDriver::addLibrary(StringRef name) {
+  // FIREBOX PATCH (firebox#25T): in the family's GNU dialect, a dynamic -lc
+  // is the family's libc provider, as -lc on a musl Linux finds libc.so,
+  // the development link to libc.musl-<arch>.so.1. The multiarch directory
+  // holds the provider under its runtime name only (no libc.so, so a plain
+  // wasm-ld -lc cannot bind it by accident); the muslfirebox driver names it
+  // itself, and the dialect resolves -lc to the same file, so a direct
+  // `ld ... -lc` records the same NEEDED a driver link does.
+  if (ctx.arg.gnuDialect && name == "c" && !ctx.arg.isStatic)
+    if (std::optional<std::string> path =
+            findFromSearchPaths(gnuDialectLibcProvider())) {
+      addFile(saver().save(*path));
+      return;
+    }
   if (std::optional<std::string> path = searchLibrary(name))
     addFile(saver().save(*path));
   else {
@@ -958,6 +983,18 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
       break;
     }
   }
+  // FIREBOX PATCH (firebox#25T): what the loader supplies to every dynamic
+  // module, as ld.so supplies its own symbols: the __c_longjmp and
+  // __cpp_exception tags, named in the family's wasm-ld stub library. The
+  // muslfirebox driver adds it to every dynamic link (#B16 L10); the dialect
+  // finds it in its default directories, so a direct `ld` link of an object
+  // that uses setjmp or C++ exceptions imports the tags as a driver link
+  // does. A stub entry imports a name only when the module references it.
+  if (ctx.arg.gnuDialect && !ctx.arg.relocatable &&
+      (ctx.arg.pie || ctx.arg.shared) && !files.empty())
+    if (std::optional<std::string> stub =
+            findFromSearchPaths("firebox-loader.stub"))
+      addFile(saver().save(*stub));
   if (files.empty() && errorCount() == 0)
     error("no input files");
 }
@@ -1339,7 +1376,14 @@ static void readConfigs(opt::InputArgList &args) {
   // gets them here). An object built without atomics cannot share it, and
   // the link says so.
   bool gnuShared = ctx.arg.gnuDialect && args.hasArg(OPT_shared);
-  if (gnuShared)
+  // FIREBOX PATCH (firebox#25T): an executable the dialect links is a PIE,
+  // the family's dynamic executable, as the muslfirebox driver's default
+  // executable is and as GNU ld's default executable is dynamic. -no-pie
+  // and -static/-Bstatic keep wasm-ld's non-PIC link.
+  bool gnuPie = ctx.arg.gnuDialect && !gnuShared &&
+                !args.hasArg(OPT_relocatable) && !args.hasArg(OPT_Bstatic) &&
+                args.hasFlag(OPT_pie, OPT_no_pie, true);
+  if (gnuShared || gnuPie)
     ctx.arg.experimentalPic = true;
   ctx.arg.entry = getEntry(args);
   ctx.arg.exportAll = args.hasArg(OPT_export_all);
@@ -1355,6 +1399,12 @@ static void readConfigs(opt::InputArgList &args) {
       ctx.arg.memoryImport = {defaultModule, argValue};
   } else if (args.hasArg(OPT_import_memory)) {
     ctx.arg.memoryImport = {defaultModule, memoryName};
+  } else if (gnuPie && !args.hasArg(OPT_export_memory) &&
+             !args.hasArg(OPT_export_memory_with_name)) {
+    // FIREBOX PATCH (firebox#25T): a main imports the process's one memory,
+    // which every module of the process shares (a PIE without it fails to
+    // load), as the driver passes --import-memory for every main.
+    ctx.arg.memoryImport = {defaultModule, memoryName};
   }
 
   if (args.hasArg(OPT_export_memory_with_name)) {
@@ -1363,7 +1413,7 @@ static void readConfigs(opt::InputArgList &args) {
     ctx.arg.memoryExport = memoryName;
   }
 
-  ctx.arg.sharedMemory = args.hasArg(OPT_shared_memory) || gnuShared;
+  ctx.arg.sharedMemory = args.hasArg(OPT_shared_memory) || gnuShared || gnuPie;
   ctx.arg.soName = args.getLastArgValue(OPT_soname);
   ctx.arg.importTable = args.hasArg(OPT_import_table);
   ctx.arg.importUndefined = args.hasArg(OPT_import_undefined);
@@ -1391,7 +1441,7 @@ static void readConfigs(opt::InputArgList &args) {
   ctx.arg.mergeDataSegments =
       args.hasFlag(OPT_merge_data_segments, OPT_no_merge_data_segments,
                    !ctx.arg.relocatable);
-  ctx.arg.pie = args.hasFlag(OPT_pie, OPT_no_pie, false);
+  ctx.arg.pie = args.hasFlag(OPT_pie, OPT_no_pie, false) || gnuPie;
   ctx.arg.printGcSections =
       args.hasFlag(OPT_print_gc_sections, OPT_no_print_gc_sections, false);
   ctx.arg.saveTemps = args.hasArg(OPT_save_temps);
@@ -1497,8 +1547,11 @@ static void readConfigs(opt::InputArgList &args) {
   }
 
   // Default value of exportDynamic depends on `-shared`
-  ctx.arg.exportDynamic =
-      args.hasFlag(OPT_export_dynamic, OPT_no_export_dynamic, ctx.arg.shared);
+  // FIREBOX PATCH (firebox#25T): the dialect's PIE exports what it defines,
+  // as the driver's does (a Linux PIE's symbols are what the libraries it
+  // loads bind to; wasm has no dynamic symbol table to fill selectively).
+  ctx.arg.exportDynamic = args.hasFlag(OPT_export_dynamic, OPT_no_export_dynamic,
+                                       ctx.arg.shared || gnuPie);
 
   // Parse wasm32/64.
   if (auto *arg = args.getLastArg(OPT_m)) {
@@ -1510,6 +1563,13 @@ static void readConfigs(opt::InputArgList &args) {
     else
       error("invalid target architecture: " + s);
   }
+
+  // FIREBOX PATCH (firebox#25T): a main's memory may grow to the provider's
+  // maximum (wasm-ld's default maximum is the initial size), as the driver
+  // passes for every main. After -m: the maximum is the width's.
+  if (gnuPie && !ctx.arg.maxMemory && !ctx.arg.noGrowableMemory)
+    ctx.arg.maxMemory =
+        ctx.arg.is64.value_or(false) ? 8589934592ULL : 4294967296ULL;
 
   // FIREBOX PATCH (firebox#H3V): as the Linux family's system linker, `ld`
   // searches GNU ld's default directories after every -L, as GNU ld does
@@ -2345,6 +2405,118 @@ static void checkZOptions(opt::InputArgList &args) {
       warn("unknown -z value: " + StringRef(arg->getValue()));
 }
 
+// FIREBOX PATCH (firebox#25T): the width a GNU-dialect link without -m is
+// for. The triple-named linker is its triple's; a bare `ld` reads its first
+// input that is a wasm object (or the first wasm member of an archive), as
+// ELF lld infers its emulation from its first object file. Nothing readable:
+// unset, and wasm-ld's own default and diagnostics apply.
+static std::optional<bool> inferGnuDialectWidth(StringRef progName,
+                                                opt::InputArgList &args) {
+  if (progName.starts_with("wasm64-"))
+    return true;
+  if (progName.starts_with("wasm32-"))
+    return false;
+  for (auto *arg : args.filtered(OPT_INPUT)) {
+    ErrorOr<std::unique_ptr<MemoryBuffer>> mb =
+        MemoryBuffer::getFile(arg->getValue(), /*IsText=*/false,
+                              /*RequiresNullTerminator=*/false);
+    if (!mb)
+      continue;
+    MemoryBufferRef ref = (*mb)->getMemBufferRef();
+    switch (identify_magic(ref.getBuffer())) {
+    case file_magic::wasm_object: {
+      Expected<std::unique_ptr<WasmObjectFile>> obj =
+          WasmObjectFile::createWasmObjectFile(ref);
+      if (!obj) {
+        consumeError(obj.takeError());
+        continue;
+      }
+      return (*obj)->getArch() == Triple::wasm64;
+    }
+    case file_magic::archive: {
+      Expected<std::unique_ptr<Archive>> ar = Archive::create(ref);
+      if (!ar) {
+        consumeError(ar.takeError());
+        continue;
+      }
+      Error err = Error::success();
+      for (const Archive::Child &c : (*ar)->children(err)) {
+        Expected<MemoryBufferRef> member = c.getMemoryBufferRef();
+        if (!member) {
+          consumeError(member.takeError());
+          continue;
+        }
+        if (identify_magic(member->getBuffer()) != file_magic::wasm_object)
+          continue;
+        Expected<std::unique_ptr<WasmObjectFile>> obj =
+            WasmObjectFile::createWasmObjectFile(*member);
+        if (!obj) {
+          consumeError(obj.takeError());
+          continue;
+        }
+        consumeError(std::move(err));
+        return (*obj)->getArch() == Triple::wasm64;
+      }
+      consumeError(std::move(err));
+      continue;
+    }
+    default:
+      continue;
+    }
+  }
+  return std::nullopt;
+}
+
+// FIREBOX PATCH (firebox#25T): every module the family's GNU dialect links
+// can fork, as every module the muslfirebox driver links can (firebox#TZZ):
+// the runtime captures a stack with Asyncify, which must instrument each
+// module whose frames may be live when it does, a dlopen'd XS module's
+// included. A direct `ld` link is a link like the driver's, so the dialect
+// runs the pass the driver runs after it, with the driver's flags:
+// `fbx-transform <out> --asyncify --no-inline=* -O2 [--enable-memory64]
+// (-g | --strip-target-features)`. A -r link makes no module and is not
+// transformed; an output that is not a regular file (`-o /dev/null`, the
+// ctypes find_library probe) has nothing to transform. The tool is found
+// beside the linker as invoked, then on PATH. Missing, the link fails, as the
+// driver's does: the module could not fork, and nothing would say so.
+static void runGnuDialectForkTransform(const char *argv0) {
+  StringRef out = ctx.arg.outputFile;
+  if (!sys::fs::is_regular_file(out))
+    return;
+  std::string tool;
+  StringRef dir = sys::path::parent_path(argv0);
+  if (!dir.empty())
+    if (ErrorOr<std::string> p = sys::findProgramByName("fbx-transform", {dir}))
+      tool = *p;
+  if (tool.empty())
+    if (ErrorOr<std::string> p = sys::findProgramByName("fbx-transform"))
+      tool = *p;
+  if (tool.empty()) {
+    error("fbx-transform not found: every Firebox Linux module is linked with "
+          "the fork transform, so '" +
+          out + "' cannot be made to fork(); install the fbx-transform package");
+    sys::fs::remove(out);
+    return;
+  }
+  SmallVector<StringRef, 12> targs = {tool, out, "--asyncify", "--no-inline=*",
+                                      "-O2"};
+  if (ctx.arg.is64.value_or(false))
+    targs.push_back("--enable-memory64");
+  targs.push_back(ctx.arg.stripAll ? "--strip-target-features" : "-g");
+  targs.push_back("-o");
+  targs.push_back(out);
+  std::string errMsg;
+  int rc = sys::ExecuteAndWait(tool, targs, /*Env=*/std::nullopt,
+                               /*Redirects=*/{}, /*SecondsToWait=*/0,
+                               /*MemoryLimit=*/0, &errMsg);
+  if (rc != 0) {
+    error("fork transform failed (" + tool + " exited " + Twine(rc) +
+          (errMsg.empty() ? "" : ": " + errMsg) + "): '" + out +
+          "' is not a program");
+    sys::fs::remove(out);
+  }
+}
+
 LinkerDriver::LinkerDriver(Ctx &ctx) : ctx(ctx) {}
 
 void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
@@ -2432,6 +2604,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   cl::ResetAllOptionOccurrences();
   cl::ParseCommandLineOptions(v.size(), v.data());
 
+  // FIREBOX PATCH (firebox#25T): the dialect knows the width without -m, as
+  // a Linux linker knows its emulation: <arch>-unknown-linux-muslfirebox-ld
+  // is that width's linker (`cc -print-prog-name=ld` names it, and libtool's
+  // `$LD -r` passes no -m), and a bare `ld` takes the width of its first
+  // input object, as ELF lld takes its emulation. -m still wins.
+  if (gnuIdentity && !args.hasArg(OPT_m))
+    ctx.arg.is64 = inferGnuDialectWidth(progName, args);
+
   readConfigs(args);
   setConfigs();
 
@@ -2472,11 +2652,18 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // FIREBOX PATCH (firebox#H3V): a module's TLS and relocation entry points,
   // which the Firebox loader calls; the muslfirebox driver passes the same
   // list as --export-if-defined (#B16 L10) for the links it makes.
-  if (ctx.arg.gnuDialect && ctx.arg.shared)
+  // FIREBOX PATCH (firebox#25T): a PIE's too, and its __main_argc_argv,
+  // which libc's __main_void calls main through (without the export a PIE's
+  // main is garbage-collected and the program is a no-op).
+  if (ctx.arg.gnuDialect && (ctx.arg.shared || ctx.arg.pie) &&
+      !ctx.arg.relocatable)
     for (const char *name :
          {"__tls_size", "__tls_align", "__tls_base", "__wasm_init_tls",
           "__wasm_apply_tls_relocs", "__wasm_apply_data_relocs"})
       ctx.arg.exportedSymbols.insert(name);
+  if (ctx.arg.gnuDialect && ctx.arg.pie && !ctx.arg.shared &&
+      !ctx.arg.relocatable)
+    ctx.arg.exportedSymbols.insert("__main_argc_argv");
 
   for (auto *arg : args.filtered(OPT_export)) {
     ctx.arg.exportedSymbols.insert(arg->getValue());
@@ -2657,8 +2844,17 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (errorCount())
     return;
 
+  // FIREBOX PATCH (firebox#25T): see runGnuDialectForkTransform.
+  bool forkTransform = ctx.arg.gnuDialect && !ctx.arg.relocatable &&
+                       !ctx.arg.outputFile.empty();
+  if (forkTransform)
+    ctx.arg.keepSections.insert("target_features");
+
   // Write the result to the file.
   writeResult();
+
+  if (forkTransform && errorCount() == 0)
+    runGnuDialectForkTransform(argsArr[0]);
 }
 
 } // namespace lld::wasm

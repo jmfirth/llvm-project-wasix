@@ -8,6 +8,9 @@
 
 # RUN: rm -rf %t && mkdir -p %t
 # RUN: ln -sf wasm-ld %t/wasm32-unknown-linux-muslfirebox-ld
+## A no-op stand-in for the fork transform every GNU-dialect link runs
+## (gnu-dialect-link.s tests the transform itself).
+# RUN: printf '#!/bin/sh\nexit 0\n' > %t/fbx-transform && chmod +x %t/fbx-transform
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %s -o %t/a.o
 # RUN: %t/wasm32-unknown-linux-muslfirebox-ld -shared %t/a.o -o %t/a.so 2>&1 | count 0
 # RUN: obj2yaml %t/a.so | FileCheck %s

@@ -39,6 +39,12 @@ void SymbolTable::addFile(InputFile *file, StringRef symName) {
 
   // .so file
   if (auto *f = dyn_cast<SharedFile>(file)) {
+    // FIREBOX PATCH (firebox#25T): -t/--trace names every input file, shared
+    // libraries included, as GNU ld and ELF lld do. Build tooling reads it to
+    // learn which file -l<name> resolved to (CPython's ctypes.util
+    // find_library runs `cc -Wl,-t -l<name>` and `ld -t -l<name>`).
+    if (ctx.arg.trace)
+      message(toString(file));
     // If we are not reporting undefined symbols that we don't actualy
     // parse the shared library symbol table.
     f->parse();

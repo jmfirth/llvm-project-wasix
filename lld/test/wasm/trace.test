@@ -6,3 +6,13 @@ CHECK: {{.*}}.foo.o
 
 # Check --trace alias
 RUN: wasm-ld %t.foo.o -o %t.trace.out.wasm --trace 2>&1 | FileCheck %s
+
+# FIREBOX PATCH (firebox#25T): a shared library is named too, in input order,
+# as GNU ld and ELF lld name it (CPython's ctypes.util.find_library reads
+# `cc -Wl,-t -l<name>` to learn which file -l<name> resolved to).
+RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %p/Inputs/ret32.s -o %t.ret32.o
+RUN: wasm-ld -shared --experimental-pic %t.ret32.o -o %t.libret.so
+RUN: wasm-ld -pie --experimental-pic --import-memory %t.foo.o %t.libret.so -o %t.so.out.wasm -t 2>&1 \
+RUN:   | FileCheck %s --check-prefix=SHARED
+SHARED:      {{.*}}.foo.o
+SHARED-NEXT: {{.*}}.libret.so

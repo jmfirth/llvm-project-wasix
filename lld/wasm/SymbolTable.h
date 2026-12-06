@@ -15,6 +15,7 @@
 #include "lld/Common/LLVM.h"
 #include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/BinaryFormat/WasmTraits.h"
 #include <optional>
 
@@ -89,6 +90,15 @@ public:
 
   void addLazy(StringRef name, InputFile *f);
 
+  // FIREBOX PATCH (firebox#7JX): an undefined symbol of an input shared
+  // library, as ELF lld's SharedFile::parse adds one: a definition in this
+  // link is exported for the library to bind to, and a non-weak reference
+  // extracts the archive member that defines it, whichever of the two comes
+  // first on the command line (a weak one extracts nothing, as a weak
+  // undefined symbol does not).
+  void addSharedReference(StringRef name, InputFile *file, bool weak);
+  void exportSharedReferences();
+
   bool addComdat(StringRef name);
 
   DefinedData *addSyntheticDataSymbol(StringRef name, uint32_t flags);
@@ -128,6 +138,11 @@ private:
   // variants of the same symbol with different signatures.
   llvm::DenseMap<llvm::CachedHashStringRef, std::vector<Symbol *>> symVariants;
   llvm::DenseMap<WasmSignature, DefinedFunction *> stubFunctions;
+
+  // FIREBOX PATCH (firebox#7JX): see addSharedReference. Each name, with the
+  // first shared library that references it non-weakly (for --why-extract),
+  // or null while every reference is weak.
+  llvm::MapVector<llvm::CachedHashStringRef, InputFile *> sharedReferences;
 
   // Comdat groups define "link once" sections. If two comdat groups have the
   // same name, only one of them is linked, and the other is ignored. This set

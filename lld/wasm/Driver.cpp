@@ -2807,6 +2807,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       sym->forceExport = true;
   }
 
+  // FIREBOX PATCH (firebox#7JX): see SymbolTable::exportSharedReferences.
+  if (!ctx.arg.relocatable)
+    symtab->exportSharedReferences();
+
   if (!ctx.arg.relocatable && !ctx.isPic) {
     // Add synthetic dummies for weak undefined functions.  Must happen
     // after LTO otherwise functions may not yet have signatures.

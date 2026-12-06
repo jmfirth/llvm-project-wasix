@@ -474,6 +474,19 @@ void SharedFile::parse() {
 
   for (const SymbolRef &sym : wasmObj->symbols()) {
     const WasmSymbol &wasmSym = wasmObj->getWasmSymbol(sym.getRawDataRefImpl());
+    // FIREBOX PATCH (firebox#7JX): the library's undefined symbols are its
+    // imports (WasmObjectFile). A function or data reference that the
+    // dynamic linker binds by name (an `env` import, or a GOT entry) is one
+    // this link may satisfy: see SymbolTable::addSharedReference.
+    if (wasmSym.isUndefined()) {
+      StringRef module = wasmSym.Info.ImportModule.value_or("");
+      if ((wasmSym.isTypeFunction() || wasmSym.isTypeData()) &&
+          (module == defaultModule || module == "GOT.mem" ||
+           module == "GOT.func"))
+        symtab->addSharedReference(wasmSym.Info.Name, this,
+                                   wasmSym.isBindingWeak());
+      continue;
+    }
     if (wasmSym.isDefined()) {
       StringRef name = wasmSym.Info.Name;
       // Certain shared library exports are known to be DSO-local so we

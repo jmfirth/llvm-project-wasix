@@ -951,6 +951,16 @@ void SymbolTable::addLazy(StringRef name, InputFile *file) {
 
   if (wasInserted) {
     replaceSymbol<LazySymbol>(s, name, 0, file);
+    // FIREBOX PATCH (firebox#7JX): a shared library read earlier references
+    // it (ELF lld records that reference as an Undefined symbol, which the
+    // archive's lazy symbol then extracts).
+    auto it = sharedReferences.find(CachedHashStringRef(name));
+    if (it != sharedReferences.end() && it->second) {
+      cast<LazySymbol>(s)->extract();
+      if (!ctx.arg.whyExtract.empty())
+        ctx.whyExtractRecords.emplace_back(toString(it->second), s->getFile(),
+                                           *s);
+    }
     return;
   }
 
@@ -978,6 +988,38 @@ void SymbolTable::addLazy(StringRef name, InputFile *file) {
   LazySymbol(name, 0, file).extract();
   if (!ctx.arg.whyExtract.empty())
     ctx.whyExtractRecords.emplace_back(toString(oldFile), s->getFile(), *s);
+}
+
+// FIREBOX PATCH (firebox#7JX): see the declaration. Only the extraction and
+// the export are ELF's: a reference nothing defines stays the library's own
+// business, as before (wasm-ld does not check a shared library's undefined
+// symbols; --no-allow-shlib-undefined is refused), so no Undefined symbol is
+// added and nothing new is imported or reported.
+void SymbolTable::addSharedReference(StringRef name, InputFile *file,
+                                     bool weak) {
+  InputFile *&ref = sharedReferences[CachedHashStringRef(name)];
+  if (weak || ref)
+    return;
+  ref = file;
+  Symbol *s = find(name);
+  if (!s || !s->isLazy())
+    return;
+  cast<LazySymbol>(s)->extract();
+  if (!ctx.arg.whyExtract.empty())
+    ctx.whyExtractRecords.emplace_back(toString(file), s->getFile(), *s);
+}
+
+// A definition in this link that a shared library references is what that
+// library binds to at load, so it is exported, as ELF lld puts it in .dynsym
+// (exportDynamic) without --export-dynamic. A hidden or local definition is
+// not, there as here.
+void SymbolTable::exportSharedReferences() {
+  for (auto &entry : sharedReferences) {
+    Symbol *s = find(entry.first.val());
+    if (s && s->isDefined() && !s->isShared() && !s->isLocal() &&
+        !s->isHidden())
+      s->forceExport = true;
+  }
 }
 
 bool SymbolTable::addComdat(StringRef name) {

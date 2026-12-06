@@ -1,8 +1,10 @@
 # RUN: yaml2obj %s -o %t.so
 # RUN: llvm-nm %t.so | FileCheck %s
 #
-# CHECK: 00000001 T my_func_export
-# CHECK: 0000002a D my_global_export
+# CHECK:          U bar
+# CHECK-NEXT:          U foo
+# CHECK-NEXT: 00000001 T my_func_export
+# CHECK-NEXT: 0000002a D my_global_export
 
 --- !WASM
 FileHeader:

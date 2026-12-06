@@ -278,6 +278,7 @@ private:
   Error parseProducersSection(ReadContext &Ctx);
   Error parseTargetFeaturesSection(ReadContext &Ctx);
   Error parseRelocSection(StringRef Name, ReadContext &Ctx);
+  void addDylinkImportSymbols();
 
   wasm::WasmObjectHeader Header;
   std::vector<WasmSection> Sections;

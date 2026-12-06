@@ -387,6 +387,90 @@ WasmObjectFile::WasmObjectFile(MemoryBufferRef Buffer, Error &Err)
 
     Sections.push_back(Sec);
   }
+
+  if (HasDylinkSection && !HasLinkingSection)
+    addDylinkImportSymbols();
+}
+
+// A shared object's exports are its defined symbols (parseExportSection); its
+// imports are its undefined ones, as an ELF shared object's undefined
+// .dynsym entries are. An import binds by name:
+//  - a function import is an undefined function;
+//  - GOT.mem.<sym> imports the address of data symbol <sym>, and GOT.func.<sym>
+//    the table index of function <sym>: each is an undefined reference to
+//    <sym>, unless the module also imports <sym> itself (one symbol, as in an
+//    ELF .dynsym) or defines and exports it (a preemptible definition, which
+//    the module reaches through the GOT so that another may interpose it);
+//  - any other global, table or tag import is an undefined symbol of its kind.
+// A memory import is no symbol, as a memory export is none. dylink.0's
+// import info supplies the binding of a weak import. The info names the
+// symbol's own import (module and name) even when the module reaches it
+// through the GOT, so it is matched on the name.
+void WasmObjectFile::addDylinkImportSymbols() {
+  StringSet<> Seen;
+  for (const WasmSymbol &Sym : Symbols)
+    Seen.insert(Sym.Info.Name);
+  StringMap<uint32_t> ImportFlags;
+  for (const wasm::WasmDylinkImportInfo &II : DylinkInfo.ImportInfo)
+    ImportFlags[II.Field] = II.Flags;
+
+  auto Add = [&](const wasm::WasmImport &Im, StringRef Name, uint8_t Kind,
+                 uint32_t Index, const wasm::WasmSignature *Sig,
+                 const wasm::WasmGlobalType *GlobalType,
+                 const wasm::WasmTableType *TableType) {
+    if (!Seen.insert(Name).second)
+      return;
+    wasm::WasmSymbolInfo Info;
+    Info.Name = Name;
+    Info.Kind = Kind;
+    Info.Flags = wasm::WASM_SYMBOL_UNDEFINED;
+    auto It = ImportFlags.find(Name);
+    if (It != ImportFlags.end())
+      Info.Flags |= It->second & wasm::WASM_SYMBOL_BINDING_MASK;
+    Info.ImportModule = Im.Module;
+    Info.ImportName = Im.Field;
+    Info.ElementIndex = Index;
+    Symbols.emplace_back(Info, GlobalType, TableType, Sig);
+  };
+
+  // Direct imports first, so a GOT import of the same name is the duplicate.
+  uint32_t FuncIndex = 0, GlobalIndex = 0, TableIndex = 0, TagIndex = 0;
+  for (const wasm::WasmImport &Im : Imports) {
+    switch (Im.Kind) {
+    case wasm::WASM_EXTERNAL_FUNCTION:
+      Add(Im, Im.Field, wasm::WASM_SYMBOL_TYPE_FUNCTION, FuncIndex++,
+          &Signatures[Im.SigIndex], nullptr, nullptr);
+      break;
+    case wasm::WASM_EXTERNAL_GLOBAL:
+      if (!Im.Module.starts_with("GOT."))
+        Add(Im, Im.Field, wasm::WASM_SYMBOL_TYPE_GLOBAL, GlobalIndex,
+            nullptr, &Im.Global, nullptr);
+      GlobalIndex++;
+      break;
+    case wasm::WASM_EXTERNAL_TABLE:
+      Add(Im, Im.Field, wasm::WASM_SYMBOL_TYPE_TABLE, TableIndex++, nullptr,
+          nullptr, &Im.Table);
+      break;
+    case wasm::WASM_EXTERNAL_TAG:
+      Add(Im, Im.Field, wasm::WASM_SYMBOL_TYPE_TAG, TagIndex++,
+          &Signatures[Im.SigIndex], nullptr, nullptr);
+      break;
+    default:
+      break;
+    }
+  }
+  GlobalIndex = 0;
+  for (const wasm::WasmImport &Im : Imports) {
+    if (Im.Kind != wasm::WASM_EXTERNAL_GLOBAL)
+      continue;
+    if (Im.Module == "GOT.mem")
+      Add(Im, Im.Field, wasm::WASM_SYMBOL_TYPE_DATA, GlobalIndex, nullptr,
+          nullptr, nullptr);
+    else if (Im.Module == "GOT.func")
+      Add(Im, Im.Field, wasm::WASM_SYMBOL_TYPE_FUNCTION, GlobalIndex, nullptr,
+          nullptr, nullptr);
+    GlobalIndex++;
+  }
 }
 
 Error WasmObjectFile::parseSection(WasmSection &Sec) {

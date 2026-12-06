@@ -12,7 +12,10 @@
 
 #include "ObjDumper.h"
 #include "llvm-readobj.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/BinaryFormat/ELF.h"
 #include "llvm/Object/Wasm.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/ScopedPrinter.h"
 
 using namespace llvm;
@@ -72,6 +75,8 @@ protected:
 private:
   void printSymbols(bool ExtraSymInfo) override;
   void printDynamicSymbols() override;
+  void printDynamicTable() override;
+  void printNeededLibraries() override;
   bool isDynamic() const {
     return Obj->isSharedObject() && !Obj->isRelocatableObject();
   }
@@ -162,6 +167,56 @@ void WasmDumper::printDynamicSymbols() {
     return;
   for (const SymbolRef &Symbol : Obj->symbols())
     printSymbol(Symbol);
+}
+
+// dylink.0 records what an ELF module's .dynamic does: the libraries the
+// module needs and where to search for them. They are printed as .dynamic's
+// entries are, under the tags ELF gives the same facts (DT_NEEDED,
+// DT_RUNPATH); like DT_RUNPATH, the search paths form one entry, joined with
+// ':'.
+void WasmDumper::printDynamicTable() {
+  if (!isDynamic())
+    return;
+  const wasm::WasmDylinkInfo &Info = Obj->dylinkInfo();
+  struct Entry {
+    uint64_t Tag;
+    StringRef Type;
+    std::string Value;
+  };
+  SmallVector<Entry, 8> Entries;
+  for (StringRef Needed : Info.Needed)
+    Entries.push_back({ELF::DT_NEEDED, "NEEDED",
+                       ("Shared library: [" + Needed + "]").str()});
+  if (!Info.RuntimePath.empty())
+    Entries.push_back(
+        {ELF::DT_RUNPATH, "RUNPATH",
+         "Library runpath: [" + join(Info.RuntimePath, ":") + "]"});
+
+  W.startLine() << "DynamicSection [ (" << Entries.size() << " entries)\n";
+  bool Is64 = Obj->getBytesInAddress() == 8;
+  size_t MaxTagSize = 0;
+  for (const Entry &E : Entries)
+    MaxTagSize = std::max(MaxTagSize, E.Type.size());
+  MaxTagSize = std::max<size_t>(MaxTagSize, 4);
+  W.startLine() << "  Tag" << std::string(Is64 ? 16 : 8, ' ') << "Type"
+                << std::string(MaxTagSize - 3, ' ') << "Name/Value\n";
+  std::string ValueFmt = "%-" + std::to_string(MaxTagSize) + "s ";
+  for (const Entry &E : Entries)
+    W.startLine() << "  " << format_hex(E.Tag, Is64 ? 18 : 10, true) << " "
+                  << format(ValueFmt.c_str(), E.Type.str().c_str()) << E.Value
+                  << "\n";
+  W.startLine() << "]\n";
+}
+
+void WasmDumper::printNeededLibraries() {
+  ListScope D(W, "NeededLibraries");
+  if (!isDynamic())
+    return;
+  std::vector<StringRef> Libs(Obj->dylinkInfo().Needed.begin(),
+                              Obj->dylinkInfo().Needed.end());
+  llvm::sort(Libs);
+  for (StringRef L : Libs)
+    W.printString(L);
 }
 
 void WasmDumper::printSectionHeaders() {

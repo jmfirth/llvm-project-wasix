@@ -1,0 +1,185 @@
+# A dynamically linked module records in dylink.0 what an ELF module records
+# in .dynamic: the libraries it needs (NEEDED) and where to search for them
+# (RUNPATH, one entry joined with ':' as DT_RUNPATH is). The ELF views of
+# .dynamic print them in ELF's vocabulary, so that configure-time probes
+# written against ELF (libtool's `$OBJDUMP -p | grep RUNPATH`) read them.
+
+# RUN: yaml2obj %s -o %t.so
+# RUN: llvm-objdump -p %t.so | FileCheck %s --check-prefix=OBJDUMP --strict-whitespace
+# RUN: llvm-readobj -d --needed-libs %t.so | FileCheck %s --check-prefix=READOBJ --strict-whitespace
+# RUN: llvm-readelf -d %t.so | FileCheck %s --check-prefix=READOBJ --strict-whitespace
+
+# OBJDUMP:      Program Header:
+# OBJDUMP-NEXT: Version: 0x1
+# OBJDUMP-EMPTY:
+# OBJDUMP-NEXT: Dynamic Section:
+# OBJDUMP-NEXT:   NEEDED  libc.musl-wasm32.so.1
+# OBJDUMP-NEXT:   NEEDED  libfoo.so.2
+# OBJDUMP-NEXT:   RUNPATH /opt/a:$ORIGIN/../lib
+# OBJDUMP-EMPTY:
+
+# READOBJ:      DynamicSection [ (3 entries)
+# READOBJ-NEXT:   Tag        Type    Name/Value
+# READOBJ-NEXT:   0x00000001 NEEDED  Shared library: [libc.musl-wasm32.so.1]
+# READOBJ-NEXT:   0x00000001 NEEDED  Shared library: [libfoo.so.2]
+# READOBJ-NEXT:   0x0000001D RUNPATH Library runpath: [/opt/a:$ORIGIN/../lib]
+# READOBJ-NEXT: ]
+
+# RUN: llvm-readobj --needed-libs %t.so | FileCheck %s --check-prefix=NEEDED
+# NEEDED:      NeededLibraries [
+# NEEDED-NEXT:   libc.musl-wasm32.so.1
+# NEEDED-NEXT:   libfoo.so.2
+# NEEDED-NEXT: ]
+
+## A module that does not link dynamically has no dynamic section.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown /dev/null -o %t.o
+# RUN: llvm-objdump -p %t.o | FileCheck %s --check-prefix=NODYN-OBJDUMP --implicit-check-not=Dynamic
+# RUN: llvm-readobj -d %t.o | FileCheck %s --check-prefix=NODYN-READOBJ --implicit-check-not=DynamicSection
+# NODYN-OBJDUMP: file format wasm
+# NODYN-READOBJ: Format: WASM
+
+--- !WASM
+FileHeader:
+  Version:         0x1
+Sections:
+  - Type:            CUSTOM
+    Name:            dylink.0
+    MemorySize:      32
+    MemoryAlignment: 2
+    TableSize:       0
+    TableAlignment:  0
+    Needed:          [ libc.musl-wasm32.so.1, libfoo.so.2 ]
+    RuntimePath:     [ '/opt/a', '$ORIGIN/../lib' ]
+  - Type:            TYPE
+    Signatures:
+      - Index:           0
+        ParamTypes:      []
+        ReturnTypes:     []
+      - Index:           1
+        ParamTypes:      [ I32 ]
+        ReturnTypes:     []
+  - Type:            IMPORT
+    Imports:
+      - Module:          env
+        Field:           memory
+        Kind:            MEMORY
+        Memory:
+          Minimum:         0x1
+      - Module:          env
+        Field:           __stack_pointer
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          env
+        Field:           ext_func
+        Kind:            FUNCTION
+        SigIndex:        0
+      - Module:          env
+        Field:           weak_func
+        Kind:            FUNCTION
+        SigIndex:        0
+      - Module:          GOT.mem
+        Field:           ext_data
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          GOT.func
+        Field:           ext_fptr
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          GOT.func
+        Field:           ext_func
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          GOT.mem
+        Field:           my_data
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          env
+        Field:           __cpp_exception
+        Kind:            TAG
+        SigIndex:        1
+  - Type:            FUNCTION
+    FunctionTypes:   [ 0 ]
+  - Type:            TAG
+    TagTypes:        [ 1 ]
+  - Type:            GLOBAL
+    Globals:
+      - Index:           5
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           16
+      - Index:           6
+        Mutable:         true
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           0
+      - Index:           7
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           8
+      - Index:           8
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           4
+      - Index:           9
+        Mutable:         false
+        Type:            I64
+        InitExpr:
+          Opcode:          I64_CONST
+          Value:           1
+      - Index:           10
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           0
+  - Type:            EXPORT
+    Exports:
+      - Name:            my_func
+        Kind:            FUNCTION
+        Index:           2
+      - Name:            my_data
+        Kind:            GLOBAL
+        Index:           5
+      - Name:            __tls_base
+        Kind:            GLOBAL
+        Index:           6
+      - Name:            __tls_size
+        Kind:            GLOBAL
+        Index:           7
+      - Name:            __tls_align
+        Kind:            GLOBAL
+        Index:           8
+      - Name:            wide_value
+        Kind:            GLOBAL
+        Index:           9
+      - Name:            tls_var
+        Kind:            GLOBAL
+        Index:           10
+      - Name:            my_tag
+        Kind:            TAG
+        Index:           1
+  - Type:            CODE
+    Functions:
+      - Index:           2
+        Locals:
+        Body:            0B
+  - Type:            DATA
+    Segments:
+      - SectionOffset:   0
+        InitFlags:       0
+        Offset:
+          Opcode:          I32_CONST
+          Value:           0
+        Content:         ''

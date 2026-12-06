@@ -14,7 +14,9 @@
 #include "WasmDump.h"
 
 #include "llvm-objdump.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/Object/Wasm.h"
+#include "llvm/Support/Format.h"
 
 using namespace llvm;
 using namespace llvm::object;
@@ -26,6 +28,9 @@ class WasmDumper : public objdump::Dumper {
 public:
   WasmDumper(const WasmObjectFile &O) : Dumper(O), Obj(O) {}
   void printPrivateHeaders() override;
+
+private:
+  void printDynamicSection();
 };
 } // namespace
 
@@ -39,6 +44,32 @@ void WasmDumper::printPrivateHeaders() {
   outs() << "Version: 0x";
   outs().write_hex(Obj.getHeader().Version);
   outs() << "\n";
+  printDynamicSection();
+}
+
+// A module that links dynamically records in dylink.0 what an ELF module
+// records in .dynamic: the libraries it needs and where to search for them.
+// They are printed as ELF's dynamic section is, in its vocabulary (NEEDED,
+// RUNPATH), so that what reads that output reads these facts. Like DT_RUNPATH,
+// the search paths form one entry, joined with ':'.
+void WasmDumper::printDynamicSection() {
+  if (!Obj.isSharedObject() || Obj.isRelocatableObject())
+    return;
+  const wasm::WasmDylinkInfo &Info = Obj.dylinkInfo();
+  SmallVector<std::pair<StringRef, std::string>, 8> Entries;
+  for (StringRef Needed : Info.Needed)
+    Entries.push_back({"NEEDED", Needed.str()});
+  if (!Info.RuntimePath.empty())
+    Entries.push_back({"RUNPATH", join(Info.RuntimePath, ":")});
+
+  size_t MaxLen = 0;
+  for (const auto &E : Entries)
+    MaxLen = std::max(MaxLen, E.first.size());
+  std::string TagFmt = "  %-" + std::to_string(MaxLen) + "s ";
+  outs() << "\nDynamic Section:\n";
+  for (const auto &E : Entries)
+    outs() << format(TagFmt.c_str(), E.first.str().c_str()) << E.second
+           << "\n";
 }
 
 Error objdump::getWasmRelocationValueString(const WasmObjectFile *Obj,

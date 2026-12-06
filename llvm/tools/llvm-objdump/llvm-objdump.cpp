@@ -2990,6 +2990,15 @@ void Dumper::printSymbolTable(StringRef ArchiveName, StringRef ArchitectureName,
   }
 
   outs() << "\nDYNAMIC SYMBOL TABLE:\n";
+  // A dynamically linked wasm module's symbols are its exports and imports,
+  // what an ELF module's .dynsym holds (see WasmObjectFile).
+  if (const auto *W = dyn_cast<WasmObjectFile>(&O))
+    if (W->isSharedObject() && !W->isRelocatableObject()) {
+      for (auto I = O.symbol_begin(); I != O.symbol_end(); ++I)
+        printSymbol(*I, {}, FileName, ArchiveName, ArchitectureName,
+                    DumpDynamic);
+      return;
+    }
   if (!O.isELF()) {
     reportWarning(
         "this operation is not currently supported for this file format",

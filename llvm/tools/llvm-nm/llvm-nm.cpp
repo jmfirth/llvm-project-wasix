@@ -1820,6 +1820,12 @@ static void getXCOFFExports(XCOFFObjectFile *XCOFFObj,
 
 static Expected<SymbolicFile::basic_symbol_iterator_range>
 getDynamicSyms(SymbolicFile &Obj) {
+  // A wasm module that links dynamically (dylink.0) binds to other modules
+  // through its exports and imports, and those are its whole symbol table
+  // (WasmObjectFile): they are what an ELF module's .dynsym is.
+  if (const auto *W = dyn_cast<WasmObjectFile>(&Obj))
+    if (W->isSharedObject() && !W->isRelocatableObject())
+      return W->symbols();
   const auto *E = dyn_cast<ELFObjectFileBase>(&Obj);
   if (!E)
     return createError("File format has no dynamic symbol table");

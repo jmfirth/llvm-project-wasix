@@ -71,7 +71,10 @@ protected:
 
 private:
   void printSymbols(bool ExtraSymInfo) override;
-  void printDynamicSymbols() override { llvm_unreachable("unimplemented"); }
+  void printDynamicSymbols() override;
+  bool isDynamic() const {
+    return Obj->isSharedObject() && !Obj->isRelocatableObject();
+  }
 
   const WasmObjectFile *Obj;
 };
@@ -147,6 +150,16 @@ void WasmDumper::printRelocations() {
 void WasmDumper::printSymbols(bool /*ExtraSymInfo*/) {
   ListScope Group(W, "Symbols");
 
+  for (const SymbolRef &Symbol : Obj->symbols())
+    printSymbol(Symbol);
+}
+
+// A dynamically linked module's symbols are its exports and imports, what an
+// ELF module's .dynsym holds (see WasmObjectFile). Any other module has none.
+void WasmDumper::printDynamicSymbols() {
+  ListScope Group(W, "DynamicSymbols");
+  if (!isDynamic())
+    return;
   for (const SymbolRef &Symbol : Obj->symbols())
     printSymbol(Symbol);
 }

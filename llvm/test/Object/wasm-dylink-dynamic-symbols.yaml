@@ -1,0 +1,184 @@
+# A dynamically linked wasm module binds to other modules through its exports
+# and imports, which are its whole symbol table: they are what an ELF module's
+# .dynsym holds, and the dynamic-symbol views show them. An object file has
+# none.
+
+# RUN: yaml2obj %s -o %t.so
+# RUN: llvm-nm %t.so > %t.all
+# RUN: llvm-nm -D %t.so > %t.dyn
+# RUN: diff %t.all %t.dyn
+# RUN: llvm-nm -D %t.so | FileCheck %s --check-prefix=NM
+# RUN: llvm-objdump -T %t.so | FileCheck %s --check-prefix=OBJDUMP
+# RUN: llvm-readobj --dyn-syms %t.so | FileCheck %s --check-prefix=READOBJ
+
+# NM:      U __cpp_exception
+# NM:      ? __tls_base
+# NM:      U ext_func
+# NM:      D my_data
+# NM:      T my_func
+
+# OBJDUMP:      DYNAMIC SYMBOL TABLE:
+# OBJDUMP-NEXT: 00000001 g    DF CODE	00000003 my_func
+# OBJDUMP-NEXT: 00000010 g    DO DATA	00000000 my_data
+# OBJDUMP:      00000000      DF *UND*	00000000 ext_func
+
+# READOBJ:      DynamicSymbols [
+# READOBJ-NEXT:   Symbol {
+# READOBJ-NEXT:     Name: my_func
+# READOBJ:          Name: ext_data
+# READOBJ-NEXT:     Type: DATA
+# READOBJ-NEXT:     Flags [
+# READOBJ-NEXT:       UNDEFINED
+
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown /dev/null -o %t.o
+# RUN: not llvm-nm -D %t.o 2>&1 | FileCheck %s --check-prefix=OBJ-NM
+# RUN: llvm-readobj --dyn-syms %t.o | FileCheck %s --check-prefix=OBJ-READOBJ
+# OBJ-NM: File format has no dynamic symbol table
+# OBJ-READOBJ:      DynamicSymbols [
+# OBJ-READOBJ-NEXT: ]
+
+--- !WASM
+FileHeader:
+  Version:         0x1
+Sections:
+  - Type:            CUSTOM
+    Name:            dylink.0
+    MemorySize:      32
+    MemoryAlignment: 2
+    TableSize:       0
+    TableAlignment:  0
+    Needed:          [ libc.musl-wasm32.so.1, libfoo.so.2 ]
+    RuntimePath:     [ '/opt/a', '$ORIGIN/../lib' ]
+  - Type:            TYPE
+    Signatures:
+      - Index:           0
+        ParamTypes:      []
+        ReturnTypes:     []
+      - Index:           1
+        ParamTypes:      [ I32 ]
+        ReturnTypes:     []
+  - Type:            IMPORT
+    Imports:
+      - Module:          env
+        Field:           memory
+        Kind:            MEMORY
+        Memory:
+          Minimum:         0x1
+      - Module:          env
+        Field:           __stack_pointer
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          env
+        Field:           ext_func
+        Kind:            FUNCTION
+        SigIndex:        0
+      - Module:          env
+        Field:           weak_func
+        Kind:            FUNCTION
+        SigIndex:        0
+      - Module:          GOT.mem
+        Field:           ext_data
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          GOT.func
+        Field:           ext_fptr
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          GOT.func
+        Field:           ext_func
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          GOT.mem
+        Field:           my_data
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          env
+        Field:           __cpp_exception
+        Kind:            TAG
+        SigIndex:        1
+  - Type:            FUNCTION
+    FunctionTypes:   [ 0 ]
+  - Type:            TAG
+    TagTypes:        [ 1 ]
+  - Type:            GLOBAL
+    Globals:
+      - Index:           5
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           16
+      - Index:           6
+        Mutable:         true
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           0
+      - Index:           7
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           8
+      - Index:           8
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           4
+      - Index:           9
+        Mutable:         false
+        Type:            I64
+        InitExpr:
+          Opcode:          I64_CONST
+          Value:           1
+      - Index:           10
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           0
+  - Type:            EXPORT
+    Exports:
+      - Name:            my_func
+        Kind:            FUNCTION
+        Index:           2
+      - Name:            my_data
+        Kind:            GLOBAL
+        Index:           5
+      - Name:            __tls_base
+        Kind:            GLOBAL
+        Index:           6
+      - Name:            __tls_size
+        Kind:            GLOBAL
+        Index:           7
+      - Name:            __tls_align
+        Kind:            GLOBAL
+        Index:           8
+      - Name:            wide_value
+        Kind:            GLOBAL
+        Index:           9
+      - Name:            tls_var
+        Kind:            GLOBAL
+        Index:           10
+      - Name:            my_tag
+        Kind:            TAG
+        Index:           1
+  - Type:            CODE
+    Functions:
+      - Index:           2
+        Locals:
+        Body:            0B
+  - Type:            DATA
+    Segments:
+      - SectionOffset:   0
+        InitFlags:       0
+        Offset:
+          Opcode:          I32_CONST
+          Value:           0
+        Content:         ''

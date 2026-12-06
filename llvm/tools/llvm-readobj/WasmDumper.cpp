@@ -187,6 +187,11 @@ void WasmDumper::printDynamicTable() {
   for (StringRef Needed : Info.Needed)
     Entries.push_back({ELF::DT_NEEDED, "NEEDED",
                        ("Shared library: [" + Needed + "]").str()});
+  // FIREBOX PATCH (firebox#1EE): ELF's DT_SONAME (see
+  // WasmObjectFile::fireboxSoname).
+  if (!Obj->fireboxSoname().empty())
+    Entries.push_back({ELF::DT_SONAME, "SONAME",
+                       ("Library soname: [" + Obj->fireboxSoname() + "]").str()});
   if (!Info.RuntimePath.empty())
     Entries.push_back(
         {ELF::DT_RUNPATH, "RUNPATH",

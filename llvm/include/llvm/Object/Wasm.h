@@ -138,6 +138,10 @@ public:
   static bool classof(const Binary *v) { return v->isWasm(); }
 
   const wasm::WasmDylinkInfo &dylinkInfo() const { return DylinkInfo; }
+  // FIREBOX PATCH (firebox#CTX, #1EE): the module's soname, from the
+  // `firebox.soname` custom section wasm-ld's -soname writes (see lld's
+  // SharedFile::neededName). Empty when the module has none.
+  StringRef fireboxSoname() const { return FireboxSoname; }
   const wasm::WasmProducerInfo &getProducerInfo() const { return ProducerInfo; }
   ArrayRef<wasm::WasmFeatureEntry> getTargetFeatures() const {
     return TargetFeatures;
@@ -313,6 +317,7 @@ private:
   uint32_t TagSection = 0;
   uint32_t GlobalSection = 0;
   uint32_t TableSection = 0;
+  StringRef FireboxSoname; // FIREBOX PATCH (firebox#CTX, #1EE): kept last
 };
 
 class WasmSectionOrderChecker {

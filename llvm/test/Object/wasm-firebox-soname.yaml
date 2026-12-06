@@ -1,0 +1,72 @@
+# Firebox: wasm-ld's -soname writes the `firebox.soname` custom section (one
+# wasm name), the module's DT_SONAME. The ELF views of .dynamic print it as
+# SONAME (firebox#CTX, #1EE).
+
+# RUN: split-file %s %t
+# RUN: yaml2obj %t/good.yaml -o %t/good.so
+# RUN: llvm-objdump -p %t/good.so | FileCheck %s --check-prefix=OBJDUMP --strict-whitespace
+# RUN: llvm-readobj -d %t/good.so | FileCheck %s --check-prefix=READOBJ --strict-whitespace
+
+# OBJDUMP:      Dynamic Section:
+# OBJDUMP-NEXT:   NEEDED libc.musl-wasm32.so.1
+# OBJDUMP-NEXT:   SONAME libdso.so.1
+# OBJDUMP-EMPTY:
+
+# READOBJ:      DynamicSection [ (2 entries)
+# READOBJ-NEXT:   Tag        Type   Name/Value
+# READOBJ-NEXT:   0x00000001 NEEDED Shared library: [libc.musl-wasm32.so.1]
+# READOBJ-NEXT:   0x0000000E SONAME Library soname: [libdso.so.1]
+# READOBJ-NEXT: ]
+
+## A section that is not exactly one non-empty name is malformed.
+# RUN: yaml2obj %t/trailing.yaml -o %t/trailing.so
+# RUN: not llvm-objdump -p %t/trailing.so 2>&1 | FileCheck %s --check-prefix=BAD
+# RUN: yaml2obj %t/empty.yaml -o %t/empty.so
+# RUN: not llvm-readobj -d %t/empty.so 2>&1 | FileCheck %s --check-prefix=BAD
+# BAD: malformed firebox.soname section
+
+#--- good.yaml
+--- !WASM
+FileHeader:
+  Version:         0x1
+Sections:
+  - Type:            CUSTOM
+    Name:            dylink.0
+    MemorySize:      0
+    MemoryAlignment: 0
+    TableSize:       0
+    TableAlignment:  0
+    Needed:          [ libc.musl-wasm32.so.1 ]
+  - Type:            CUSTOM
+    Name:            firebox.soname
+    Payload:         0B6C696264736F2E736F2E31
+#--- trailing.yaml
+--- !WASM
+FileHeader:
+  Version:         0x1
+Sections:
+  - Type:            CUSTOM
+    Name:            dylink.0
+    MemorySize:      0
+    MemoryAlignment: 0
+    TableSize:       0
+    TableAlignment:  0
+    Needed:          []
+  - Type:            CUSTOM
+    Name:            firebox.soname
+    Payload:         026C6900
+#--- empty.yaml
+--- !WASM
+FileHeader:
+  Version:         0x1
+Sections:
+  - Type:            CUSTOM
+    Name:            dylink.0
+    MemorySize:      0
+    MemoryAlignment: 0
+    TableSize:       0
+    TableAlignment:  0
+    Needed:          []
+  - Type:            CUSTOM
+    Name:            firebox.soname
+    Payload:         '00'

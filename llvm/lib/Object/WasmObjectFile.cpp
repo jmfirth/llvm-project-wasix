@@ -1270,6 +1270,19 @@ Error WasmObjectFile::parseCustomSection(WasmSection &Sec, ReadContext &Ctx) {
   } else if (Sec.Name.starts_with("reloc.")) {
     if (Error Err = parseRelocSection(Sec.Name, Ctx))
       return Err;
+  } else if (Sec.Name == "firebox.soname") {
+    // FIREBOX PATCH (firebox#CTX, #1EE): one wasm `name`, a uleb128 length
+    // then exactly that many bytes, as lld's SharedFile::neededName reads it.
+    // Bounds-checked here: readString's own overrun is a fatal error.
+    unsigned N = 0;
+    const char *Err = nullptr;
+    uint64_t Len = decodeULEB128(Ctx.Ptr, &N, Ctx.End, &Err);
+    if (Err || Len == 0 || Len != uint64_t(Ctx.End - Ctx.Ptr - N))
+      return make_error<GenericBinaryError>("malformed firebox.soname section",
+                                            object_error::parse_failed);
+    FireboxSoname =
+        StringRef(reinterpret_cast<const char *>(Ctx.Ptr + N), Len);
+    Ctx.Ptr = Ctx.End;
   }
   return Error::success();
 }

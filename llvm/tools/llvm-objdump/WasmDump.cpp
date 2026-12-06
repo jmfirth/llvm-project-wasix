@@ -59,6 +59,10 @@ void WasmDumper::printDynamicSection() {
   SmallVector<std::pair<StringRef, std::string>, 8> Entries;
   for (StringRef Needed : Info.Needed)
     Entries.push_back({"NEEDED", Needed.str()});
+  // FIREBOX PATCH (firebox#1EE): ELF's DT_SONAME (see
+  // WasmObjectFile::fireboxSoname).
+  if (!Obj.fireboxSoname().empty())
+    Entries.push_back({"SONAME", Obj.fireboxSoname().str()});
   if (!Info.RuntimePath.empty())
     Entries.push_back({"RUNPATH", join(Info.RuntimePath, ":")});
 

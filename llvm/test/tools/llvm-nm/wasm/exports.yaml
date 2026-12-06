@@ -62,6 +62,6 @@ Sections:
         Alignment:       1
         Flags:           [  ]
 
-# CHECK:      00000000 D dexport
+# CHECK:      00000000 R dexport
 # CHECK-NEXT: 00000001 T fexport
-# CHECK-NEXT: 00000001 D gexport
+# CHECK-NEXT: 00000001 ? gexport

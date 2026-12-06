@@ -4,11 +4,11 @@
 
 # CHECK: 0000009f T my_func_export
 # CHECK-NEXT: 0000002a D my_global_export
-# CHECK-NEXT: 00000000 D my_table_export
+# CHECK-NEXT: 00000000 ? my_table_export
 
 # POSIX: my_func_export T 9f 3
 # POSIX-NEXT: my_global_export D 2a 0
-# POSIX-NEXT: my_table_export D 0 0
+# POSIX-NEXT: my_table_export ? 0 0
 
 --- !WASM
 FileHeader:

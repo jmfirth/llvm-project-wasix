@@ -1071,11 +1071,42 @@ static char getSymbolNMTypeChar(TapiFile &Obj, basic_symbol_iterator I) {
   }
 }
 
+// A wasm symbol's letter follows what nm's letter says about an ELF symbol:
+// where its value lives.
+//  - A function is code: t.
+//  - A data symbol lives in linear memory. In an object file its segment says
+//    which kind of data: b for zero-initialized (.bss, .tbss), r for read-only
+//    (.rodata), d otherwise. A linked module records only the symbol's
+//    address, not its segment, so its data symbols are d.
+//  - A global, table or tag is not in linear memory and has no address: it
+//    lives in an index space of its own, which ELF has no section for. nm's
+//    letter for a symbol of an object-file-format-specific kind is '?'
+//    (isWasmNonAddressable). Every other letter would claim an
+//    address: a tool that reads nm's output to declare symbols in C, as
+//    libtool's preload table does with `extern char sym;`, would declare one
+//    and take its address.
 static char getSymbolNMTypeChar(WasmObjectFile &Obj, basic_symbol_iterator I) {
   uint32_t Flags = cantFail(I->getFlags());
   if (Flags & SymbolRef::SF_Executable)
     return 't';
+  const WasmSymbol &Sym = Obj.getWasmSymbol(I->getRawDataRefImpl());
+  if (!Sym.isTypeData() || !Obj.isRelocatableObject() ||
+      Sym.Info.DataRef.Segment >= Obj.dataSegments().size())
+    return 'd';
+  StringRef SegName = Obj.dataSegments()[Sym.Info.DataRef.Segment].Data.Name;
+  if (SegName.starts_with(".bss") || SegName.starts_with(".tbss"))
+    return 'b';
+  if (SegName.starts_with(".rodata"))
+    return 'r';
   return 'd';
+}
+
+static bool isWasmNonAddressable(SymbolicFile &Obj, basic_symbol_iterator I) {
+  auto *Wasm = dyn_cast<WasmObjectFile>(&Obj);
+  if (!Wasm)
+    return false;
+  const WasmSymbol &Sym = Wasm->getWasmSymbol(I->getRawDataRefImpl());
+  return Sym.isTypeGlobal() || Sym.isTypeTable() || Sym.isTypeTag();
 }
 
 static char getSymbolNMTypeChar(IRObjectFile &Obj, basic_symbol_iterator I) {
@@ -1092,6 +1123,10 @@ static char getSymbolNMTypeChar(IRObjectFile &Obj, basic_symbol_iterator I) {
 }
 
 static bool isObject(SymbolicFile &Obj, basic_symbol_iterator I) {
+  // A wasm data symbol is an object as an ELF STT_OBJECT symbol is: weak, it
+  // is V (or v undefined), as nm prints a weak object.
+  if (auto *Wasm = dyn_cast<WasmObjectFile>(&Obj))
+    return Wasm->getWasmSymbol(I->getRawDataRefImpl()).isTypeData();
   return isa<ELFObjectFileBase>(&Obj) &&
          elf_symbol_iterator(I)->getELFType() == ELF::STT_OBJECT;
 }
@@ -1147,6 +1182,10 @@ static char getNMSectionTagAndName(SymbolicFile &Obj, basic_symbol_iterator I,
   if (isa<ELFObjectFileBase>(&Obj))
     if (ELFSymbolRef(*I).getELFType() == ELF::STT_GNU_IFUNC)
       return 'i';
+  // Before weak: W and V claim an address too (see the wasm
+  // getSymbolNMTypeChar).
+  if (isWasmNonAddressable(Obj, I))
+    return '?';
   if (!isa<MachOObjectFile>(Obj) && (Symflags & object::SymbolRef::SF_Weak))
     return isObject(Obj, I) ? 'V' : 'W';
 

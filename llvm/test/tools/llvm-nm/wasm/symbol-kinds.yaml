@@ -1,0 +1,320 @@
+# nm's letter says where a symbol's value lives. A wasm function is text; a
+# data symbol is in linear memory, and in an object file its segment says
+# which kind (b for .bss and .tbss, r for .rodata, d otherwise; V/v when weak,
+# as for a weak ELF object). A global, table or tag lives in an index space of
+# its own, not in memory, and has no address: '?', the letter nm gives a
+# symbol of an object-format-specific kind, weak or not. An undefined one is
+# still U. In a linked module a data symbol's segment is not recorded: D.
+
+# RUN: split-file %s %t
+# RUN: yaml2obj %t/obj.yaml -o %t/obj.o
+# RUN: llvm-nm %t/obj.o | FileCheck %s --check-prefix=OBJ
+# RUN: yaml2obj %t/dso.yaml -o %t/dso.so
+# RUN: llvm-nm --defined-only %t/dso.so | FileCheck %s --check-prefix=DSO
+
+# OBJ:               U __stack_pointer
+# OBJ-NEXT: 00000001 ? a_global
+# OBJ-NEXT: 00000000 ? a_table
+# OBJ-NEXT: 00000000 ? a_tag
+# OBJ-NEXT: 00000000 B in_bss
+# OBJ-NEXT: 00000008 D in_data
+# OBJ-NEXT: 00000004 r in_rodata
+# OBJ-NEXT: 0000000c B in_tbss
+# OBJ-NEXT: 00000010 V in_tdata
+
+# DSO:      00000010 ? __tls_align
+# DSO-NEXT: 00000006 ? __tls_base
+# DSO-NEXT: 0000000b ? __tls_size
+# DSO-NEXT: 00000010 D my_data
+# DSO-NEXT: 00000001 T my_func
+# DSO-NEXT: 00000001 ? my_tag
+# DSO-NEXT: 00000000 D tls_var
+# DSO-NEXT: 00000015 ? wide_value
+
+#--- obj.yaml
+--- !WASM
+FileHeader:
+  Version:         0x1
+Sections:
+  - Type:            TYPE
+    Signatures:
+      - Index:           0
+        ParamTypes:      [ I32 ]
+        ReturnTypes:     []
+  - Type:            IMPORT
+    Imports:
+      - Module:          env
+        Field:           __stack_pointer
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+  - Type:            TABLE
+    Tables:
+      - Index:           0
+        ElemType:        FUNCREF
+        Limits:
+          Minimum:         0x0
+  - Type:            TAG
+    TagTypes:        [ 0 ]
+  - Type:            GLOBAL
+    Globals:
+      - Index:           1
+        Mutable:         true
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           0
+  - Type:            DATA
+    Segments:
+      - SectionOffset:   6
+        InitFlags:       0
+        Offset:
+          Opcode:          I32_CONST
+          Value:           0
+        Content:         '00000000'
+      - SectionOffset:   15
+        InitFlags:       0
+        Offset:
+          Opcode:          I32_CONST
+          Value:           4
+        Content:         '00000000'
+      - SectionOffset:   24
+        InitFlags:       0
+        Offset:
+          Opcode:          I32_CONST
+          Value:           8
+        Content:         '00000000'
+      - SectionOffset:   33
+        InitFlags:       0
+        Offset:
+          Opcode:          I32_CONST
+          Value:           12
+        Content:         '00000000'
+      - SectionOffset:   42
+        InitFlags:       0
+        Offset:
+          Opcode:          I32_CONST
+          Value:           16
+        Content:         '00000000'
+  - Type:            CUSTOM
+    Name:            linking
+    Version:         2
+    SymbolTable:
+      - Index:           0
+        Kind:            DATA
+        Name:            in_bss
+        Flags:           [  ]
+        Segment:         0
+        Size:            4
+      - Index:           1
+        Kind:            DATA
+        Name:            in_rodata
+        Flags:           [ BINDING_LOCAL ]
+        Segment:         1
+        Size:            4
+      - Index:           2
+        Kind:            DATA
+        Name:            in_data
+        Flags:           [  ]
+        Segment:         2
+        Size:            4
+      - Index:           3
+        Kind:            DATA
+        Name:            in_tbss
+        Flags:           [ TLS ]
+        Segment:         3
+        Size:            4
+      - Index:           4
+        Kind:            DATA
+        Name:            in_tdata
+        Flags:           [ BINDING_WEAK, TLS ]
+        Segment:         4
+        Size:            4
+      - Index:           5
+        Kind:            GLOBAL
+        Name:            a_global
+        Flags:           [  ]
+        Global:          1
+      - Index:           6
+        Kind:            TABLE
+        Name:            a_table
+        Flags:           [  ]
+        Table:           0
+      - Index:           7
+        Kind:            TAG
+        Name:            a_tag
+        Flags:           [ BINDING_WEAK ]
+        Tag:             0
+      - Index:           8
+        Kind:            GLOBAL
+        Name:            __stack_pointer
+        Flags:           [ UNDEFINED ]
+        Global:          0
+    SegmentInfo:
+      - Index:           0
+        Name:            .bss.in_bss
+        Alignment:       2
+        Flags:           [  ]
+      - Index:           1
+        Name:            .rodata.in_rodata
+        Alignment:       2
+        Flags:           [  ]
+      - Index:           2
+        Name:            .data.in_data
+        Alignment:       2
+        Flags:           [  ]
+      - Index:           3
+        Name:            .tbss.in_tbss
+        Alignment:       2
+        Flags:           [ TLS ]
+      - Index:           4
+        Name:            .tdata.in_tdata
+        Alignment:       2
+        Flags:           [ TLS ]
+
+#--- dso.yaml
+--- !WASM
+FileHeader:
+  Version:         0x1
+Sections:
+  - Type:            CUSTOM
+    Name:            dylink.0
+    MemorySize:      32
+    MemoryAlignment: 2
+    TableSize:       0
+    TableAlignment:  0
+    Needed:          [ libc.musl-wasm32.so.1, libfoo.so.2 ]
+    RuntimePath:     [ '/opt/a', '$ORIGIN/../lib' ]
+  - Type:            TYPE
+    Signatures:
+      - Index:           0
+        ParamTypes:      []
+        ReturnTypes:     []
+      - Index:           1
+        ParamTypes:      [ I32 ]
+        ReturnTypes:     []
+  - Type:            IMPORT
+    Imports:
+      - Module:          env
+        Field:           memory
+        Kind:            MEMORY
+        Memory:
+          Minimum:         0x1
+      - Module:          env
+        Field:           __stack_pointer
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          env
+        Field:           ext_func
+        Kind:            FUNCTION
+        SigIndex:        0
+      - Module:          env
+        Field:           weak_func
+        Kind:            FUNCTION
+        SigIndex:        0
+      - Module:          GOT.mem
+        Field:           ext_data
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          GOT.func
+        Field:           ext_fptr
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          GOT.func
+        Field:           ext_func
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          GOT.mem
+        Field:           my_data
+        Kind:            GLOBAL
+        GlobalType:      I32
+        GlobalMutable:   true
+      - Module:          env
+        Field:           __cpp_exception
+        Kind:            TAG
+        SigIndex:        1
+  - Type:            FUNCTION
+    FunctionTypes:   [ 0 ]
+  - Type:            TAG
+    TagTypes:        [ 1 ]
+  - Type:            GLOBAL
+    Globals:
+      - Index:           5
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           16
+      - Index:           6
+        Mutable:         true
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           0
+      - Index:           7
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           8
+      - Index:           8
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           4
+      - Index:           9
+        Mutable:         false
+        Type:            I64
+        InitExpr:
+          Opcode:          I64_CONST
+          Value:           1
+      - Index:           10
+        Mutable:         false
+        Type:            I32
+        InitExpr:
+          Opcode:          I32_CONST
+          Value:           0
+  - Type:            EXPORT
+    Exports:
+      - Name:            my_func
+        Kind:            FUNCTION
+        Index:           2
+      - Name:            my_data
+        Kind:            GLOBAL
+        Index:           5
+      - Name:            __tls_base
+        Kind:            GLOBAL
+        Index:           6
+      - Name:            __tls_size
+        Kind:            GLOBAL
+        Index:           7
+      - Name:            __tls_align
+        Kind:            GLOBAL
+        Index:           8
+      - Name:            wide_value
+        Kind:            GLOBAL
+        Index:           9
+      - Name:            tls_var
+        Kind:            GLOBAL
+        Index:           10
+      - Name:            my_tag
+        Kind:            TAG
+        Index:           1
+  - Type:            CODE
+    Functions:
+      - Index:           2
+        Locals:
+        Body:            0B
+  - Type:            DATA
+    Segments:
+      - SectionOffset:   0
+        InitFlags:       0
+        Offset:
+          Opcode:          I32_CONST
+          Value:           0
+        Content:         ''

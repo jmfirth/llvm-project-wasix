@@ -62,10 +62,16 @@
 # RUN: FileCheck %s --check-prefix=T32 < %t/bin/transform.log
 # T32: {{.*}}prog.wasm --asyncify --no-inline=* -O2 -g -o {{.*}}prog.wasm
 
-## -lc is the provider; plain wasm-ld has no libc.so to find.
-# RUN: not wasm-ld --sysroot=%t/root -L%t/root/usr/lib/wasm32-linux-muslfirebox -pie \
-# RUN:   --experimental-pic --shared-memory --import-memory %t/scrt1.o %t/main.o %t/helper.o -lc -o %t/plain.wasm 2>&1 \
-# RUN:   | FileCheck %s --check-prefix=NOLC
+## -lc is the provider in any link that searches the multiarch directory,
+## spelled as the muslfirebox driver spells its own link (firebox#4PH).
+# RUN: wasm-ld --sysroot=%t/root -L%t/root/usr/lib/wasm32-linux-muslfirebox -pie \
+# RUN:   --experimental-pic --shared-memory --import-memory %t/scrt1.o %t/main.o %t/helper.o -lc -o %t/plain.wasm
+# RUN: obj2yaml %t/plain.wasm | FileCheck %s --check-prefix=PLAINLC
+# PLAINLC:      Needed:
+# PLAINLC-NEXT:   - libc.musl-wasm32.so.1
+## A link that does not search it has no libc.so to find.
+# RUN: not wasm-ld -pie --experimental-pic --shared-memory --import-memory \
+# RUN:   %t/scrt1.o %t/main.o %t/helper.o -lc -o %t/nolc.wasm 2>&1 | FileCheck %s --check-prefix=NOLC
 # NOLC: unable to find library -lc
 
 ## Without the stub in the default directories, the loader's tag is undefined.

@@ -149,6 +149,9 @@ static bool namesFireboxLinuxLibc(const ArgStringList &CmdArgs, size_t I,
   StringRef Prev = I ? StringRef(CmdArgs[I - 1]) : StringRef();
   if (A == ("-l:" + LibcName).str() || A == ("--library=:" + LibcName).str())
     return true;
+  // The provider when libc is spelled -lc (firebox#4PH): -lc resolves to it.
+  if (A == "-lc" && LibcName != "libc.a")
+    return true;
   if (A == (":" + LibcName).str() && (Prev == "-l" || Prev == "--library"))
     return true;
   return !A.starts_with("-") && llvm::sys::path::filename(A) == LibcName;
@@ -431,10 +434,21 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                                            D.SysRoot)) +
           "/libc.a");
     } else {
+      // firebox#4PH: `-lc`, as a Linux driver names libc, when the provider
+      // lies in a directory the line searches: wasm-ld resolves -lc to it
+      // there (LinkerDriver::addLibrary). Build systems read libc's name off
+      // this line (libtool's C++ postdeps, cmake's implicit link libraries)
+      // and keep only -l and -L arguments: a path would drop libc from every
+      // library they link with -nostdlib.
       LibcName = fireboxLinuxProvider(ToolChain.getTriple());
       std::string Path = ToolChain.GetFilePath(LibcName.data());
-      LibcSpec = Path == LibcName ? Args.MakeArgString(Twine("-l:") + LibcName)
-                                  : Args.MakeArgString(Path);
+      StringRef Dir = llvm::sys::path::parent_path(Path);
+      if (Path == LibcName)
+        LibcSpec = Args.MakeArgString(Twine("-l:") + LibcName);
+      else if (llvm::is_contained(ToolChain.getFilePaths(), Dir))
+        LibcSpec = "-lc";
+      else
+        LibcSpec = Args.MakeArgString(Path);
     }
     rewriteFireboxLinuxLibc(CmdArgs, LibcSpec, LibcName);
   }

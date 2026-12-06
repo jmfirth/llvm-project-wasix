@@ -921,14 +921,16 @@ static StringRef gnuDialectLibcProvider() {
 
 // Add a given library by searching it from input search paths.
 void LinkerDriver::addLibrary(StringRef name) {
-  // FIREBOX PATCH (firebox#25T): in the family's GNU dialect, a dynamic -lc
-  // is the family's libc provider, as -lc on a musl Linux finds libc.so,
-  // the development link to libc.musl-<arch>.so.1. The multiarch directory
-  // holds the provider under its runtime name only (no libc.so, so a plain
-  // wasm-ld -lc cannot bind it by accident); the muslfirebox driver names it
-  // itself, and the dialect resolves -lc to the same file, so a direct
-  // `ld ... -lc` records the same NEEDED a driver link does.
-  if (ctx.arg.gnuDialect && name == "c" && !ctx.arg.isStatic)
+  // FIREBOX PATCH (firebox#25T, #4PH): a dynamic -lc is the family's libc
+  // provider when a search directory holds one, as -lc on a musl Linux finds
+  // libc.so, the development link to libc.musl-<arch>.so.1. The multiarch
+  // directory holds the provider under its runtime name only, and only a
+  // linux-family link searches it, so a link of any other family finds no
+  // provider here and -lc means what it always did. Every spelling of a linux
+  // link resolves -lc so: a direct `ld ... -lc`, and the muslfirebox driver's
+  // own link, which names libc as `-lc` as a Linux driver does (#4PH: build
+  // systems read libc's name off the driver's verbose link line).
+  if (name == "c" && !ctx.arg.isStatic)
     if (std::optional<std::string> path =
             findFromSearchPaths(gnuDialectLibcProvider())) {
       addFile(saver().save(*path));

@@ -241,6 +241,9 @@ private:
   wasm::WasmFunction &getDefinedFunction(uint32_t Index);
   const wasm::WasmFunction &getDefinedFunction(uint32_t Index) const;
   const wasm::WasmGlobal &getDefinedGlobal(uint32_t Index) const;
+  const wasm::WasmGlobalType &getGlobalType(uint32_t Index) const;
+  bool isDataAddressExport(StringRef Name,
+                           const wasm::WasmGlobalType &Type) const;
   wasm::WasmTag &getDefinedTag(uint32_t Index);
 
   const WasmSection &getWasmSection(DataRefImpl Ref) const;

@@ -1473,6 +1473,13 @@ Error WasmObjectFile::parseExportSection(ReadContext &Ctx) {
       if (!isValidGlobalIndex(Ex.Index))
         return make_error<GenericBinaryError>("invalid global export",
                                               object_error::parse_failed);
+      GlobalType = &getGlobalType(Ex.Index);
+      if (!isDataAddressExport(Ex.Name, *GlobalType)) {
+        Info.Kind = wasm::WASM_SYMBOL_TYPE_GLOBAL;
+        Info.ElementIndex = Ex.Index;
+        break;
+      }
+      GlobalType = nullptr;
       Info.Kind = wasm::WASM_SYMBOL_TYPE_DATA;
       uint64_t Offset = 0;
       if (isDefinedGlobalIndex(Ex.Index)) {
@@ -1487,6 +1494,11 @@ Error WasmObjectFile::parseExportSection(ReadContext &Ctx) {
         }
       }
       Info.DataRef = wasm::WasmDataReference{0, Offset, 0};
+      // dylink.0's export info marks a TLS symbol, whose exported value is
+      // an offset from __tls_base rather than from __memory_base.
+      for (const wasm::WasmDylinkExportInfo &EI : DylinkInfo.ExportInfo)
+        if (EI.Name == Ex.Name)
+          Info.Flags |= EI.Flags & wasm::WASM_SYMBOL_TLS;
       break;
     }
     case wasm::WASM_EXTERNAL_TAG:
@@ -1588,6 +1600,34 @@ WasmObjectFile::getDefinedFunction(uint32_t Index) const {
 const wasm::WasmGlobal &WasmObjectFile::getDefinedGlobal(uint32_t Index) const {
   assert(isDefinedGlobalIndex(Index));
   return Globals[Index - NumImportedGlobals];
+}
+
+const wasm::WasmGlobalType &
+WasmObjectFile::getGlobalType(uint32_t Index) const {
+  assert(isValidGlobalIndex(Index));
+  if (isDefinedGlobalIndex(Index))
+    return getDefinedGlobal(Index).Type;
+  for (const wasm::WasmImport &Im : Imports)
+    if (Im.Kind == wasm::WASM_EXTERNAL_GLOBAL && Index-- == 0)
+      return Im.Global;
+  llvm_unreachable("imported global index without an import");
+}
+
+// A linked module has no symbol table, so its exports stand in for one. The
+// linker exports a data symbol as an immutable global holding the symbol's
+// address, of the memory's address type. Every other exported global holds a
+// value, not an address, and is a global symbol: a mutable global, a global of
+// any other type, and the globals wasm-ld synthesizes and exports itself
+// (the stack pointer, and the TLS block's base, size and alignment, whose
+// values are no more addresses in this module than the stack pointer's is).
+bool WasmObjectFile::isDataAddressExport(
+    StringRef Name, const wasm::WasmGlobalType &Type) const {
+  if (Type.Mutable)
+    return false;
+  if (Type.Type != (HasMemory64 ? wasm::WASM_TYPE_I64 : wasm::WASM_TYPE_I32))
+    return false;
+  return Name != "__stack_pointer" && Name != "__tls_base" &&
+         Name != "__tls_size" && Name != "__tls_align";
 }
 
 wasm::WasmTag &WasmObjectFile::getDefinedTag(uint32_t Index) {
@@ -1971,7 +2011,9 @@ uint32_t WasmObjectFile::getSymbolSize(SymbolRef Symb) const {
   if (!Sym.isDefined())
     return 0;
   if (Sym.isTypeGlobal())
-    return getDefinedGlobal(Sym.Info.ElementIndex).Size;
+    return isDefinedGlobalIndex(Sym.Info.ElementIndex)
+               ? getDefinedGlobal(Sym.Info.ElementIndex).Size
+               : 0;
   if (Sym.isTypeData())
     return Sym.Info.DataRef.Size;
   if (Sym.isTypeFunction())

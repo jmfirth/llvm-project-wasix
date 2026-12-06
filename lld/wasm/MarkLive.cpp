@@ -62,6 +62,11 @@ void MarkLive::enqueue(Symbol *sym) {
 
   sym->markLive();
 
+  // FIREBOX PATCH (firebox#8ZY): a signature adapter calls its target, and its
+  // synthetic body has no relocation to say so.
+  if (Symbol *target = symtab->getSignatureAdapterTarget(sym))
+    enqueue(target);
+
   if (markImplicitDeps) {
     if (auto obj = dyn_cast<ObjFile>(file)) {
       // Mark as live the ctor functions in the object that defines this symbol.

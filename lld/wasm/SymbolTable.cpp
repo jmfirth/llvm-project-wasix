@@ -1112,6 +1112,49 @@ InputFunction *SymbolTable::replaceWithUnreachable(Symbol *sym,
   return func;
 }
 
+// FIREBOX PATCH (firebox#8ZY): see handleSymbolVariants. The adapter has the
+// call site's signature, so every reference from the call site's object
+// validates against it, as the unreachable stub did; its body (written by the
+// Writer once function indices are known) calls the definition.
+void SymbolTable::replaceWithAdapter(Symbol *sym, FunctionSymbol *target,
+                                     StringRef debugName) {
+  const WasmSignature *sig = cast<FunctionSymbol>(sym)->signature;
+  auto *func = make<SyntheticFunction>(*sig, sym->getName(), debugName);
+  func->setBody(unreachableFn); // until the Writer writes the call
+  ctx.syntheticFunctions.emplace_back(func);
+  replaceSymbol<DefinedFunction>(sym, debugName, WASM_SYMBOL_BINDING_LOCAL,
+                                 nullptr, func);
+  // A shared definition is called through its import.
+  if (target->isShared())
+    target->isUsedInRegularObj = true;
+  adapters.push_back({cast<DefinedFunction>(sym), target});
+  adapterTargets[sym] = target;
+}
+
+// FIREBOX PATCH (firebox#8ZY): what an ELF calling convention does with a call
+// whose declared signature differs from the callee's, an adapter can do for
+// values of wasm's four number types: they travel in registers there, an
+// argument the callee does not take is ignored, one it takes but the caller
+// did not pass reads whatever the register holds, and a result the caller
+// does not expect is ignored. A reference or vector type has no such
+// counterpart (no C type is one), so a signature with one keeps the trap.
+static bool isNumberType(ValType t) {
+  return t == ValType::I32 || t == ValType::I64 || t == ValType::F32 ||
+         t == ValType::F64;
+}
+
+static bool canAdaptSignature(const WasmSignature &a, const WasmSignature &b) {
+  for (const WasmSignature *sig : {&a, &b}) {
+    for (ValType t : sig->Params)
+      if (!isNumberType(t))
+        return false;
+    for (ValType t : sig->Returns)
+      if (!isNumberType(t))
+        return false;
+  }
+  return true;
+}
+
 void SymbolTable::replaceWithUndefined(Symbol *sym) {
   // Add a synthetic dummy for weak undefined functions.  These dummies will
   // be GC'd if not used as the target of any "call" instructions.
@@ -1206,6 +1249,21 @@ void SymbolTable::handleSymbolVariants() {
       if (symbol != defined) {
         auto *f = cast<FunctionSymbol>(symbol);
         reportFunctionSignatureMismatch(symName, f, defined, false);
+        // FIREBOX PATCH (firebox#8ZY): the call site calls the definition
+        // through an adapter of its own signature where the ELF calling
+        // conventions would run the call (canAdaptSignature); a call through
+        // a C prototype that disagrees with the definition is undefined
+        // behaviour, and every ELF ABI runs it. Only a signature an adapter
+        // cannot express keeps upstream's trapping stub. A -r link keeps the
+        // stub too: its output is relinked, and a synthetic body carries no
+        // relocations for that.
+        if (!ctx.arg.relocatable &&
+            canAdaptSignature(*f->signature, *defined->signature)) {
+          StringRef debugName =
+              saver().save("signature_adapter:" + toString(*f));
+          replaceWithAdapter(f, defined, debugName);
+          continue;
+        }
         StringRef debugName =
             saver().save("signature_mismatch:" + toString(*f));
         replaceWithUnreachable(f, *f->signature, debugName);

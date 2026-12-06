@@ -68,6 +68,7 @@ private:
   void createCallCtorsFunction();
   void createInitTLSFunction();
   void createCommandExportWrappers();
+  void createSignatureAdapters(); // FIREBOX PATCH (firebox#8ZY)
   void createCommandExportWrapper(uint32_t functionIndex, DefinedFunction *f);
 
   void assignIndexes();
@@ -1579,6 +1580,101 @@ void Writer::createCallCtorsFunction() {
   createFunction(ctx.sym.callCtors, bodyContent);
 }
 
+// FIREBOX PATCH (firebox#8ZY): each signature adapter's body (see
+// SymbolTable::handleSymbolVariants). It passes the call site's arguments to
+// the definition and returns the definition's result to the call site,
+// position by position, as an ELF calling convention passes them in
+// registers:
+//  - an integer passed where an integer is taken keeps its low bits (i64
+//    from i32 is zero-extended, as a 32-bit register write zero-extends on
+//    x86-64 and AArch64), and a float where a float is taken keeps its value;
+//  - a value the receiver takes but was not given, or was given in the other
+//    register class (integer for float, or float for integer), is zero, a
+//    value ELF leaves unspecified (the receiver reads an unrelated register);
+//  - a value given but not taken is dropped.
+static bool sameRegisterClass(ValType a, ValType b) {
+  auto isInt = [](ValType t) { return t == ValType::I32 || t == ValType::I64; };
+  return isInt(a) == isInt(b);
+}
+
+static void writeConvert(raw_ostream &os, ValType from, ValType to) {
+  if (from == to)
+    return;
+  if (from == ValType::I32 && to == ValType::I64)
+    writeU8(os, 0xad, "i64.extend_i32_u");
+  else if (from == ValType::I64 && to == ValType::I32)
+    writeU8(os, 0xa7, "i32.wrap_i64");
+  else if (from == ValType::F32 && to == ValType::F64)
+    writeU8(os, 0xbb, "f64.promote_f32");
+  else if (from == ValType::F64 && to == ValType::F32)
+    writeU8(os, 0xb6, "f32.demote_f64");
+  else
+    llvm_unreachable("conversion across register classes");
+}
+
+static void writeZero(raw_ostream &os, ValType t) {
+  switch (t) {
+  case ValType::I32:
+    writeU8(os, WASM_OPCODE_I32_CONST, "i32.const");
+    writeSleb128(os, 0, "0");
+    return;
+  case ValType::I64:
+    writeU8(os, WASM_OPCODE_I64_CONST, "i64.const");
+    writeSleb128(os, 0, "0");
+    return;
+  case ValType::F32:
+    writeU8(os, WASM_OPCODE_F32_CONST, "f32.const");
+    writeU32(os, 0, "0");
+    return;
+  case ValType::F64:
+    writeU8(os, WASM_OPCODE_F64_CONST, "f64.const");
+    writeU32(os, 0, "0 (low)");
+    writeU32(os, 0, "0 (high)");
+    return;
+  default:
+    llvm_unreachable("adapter of a non-number type");
+  }
+}
+
+void Writer::createSignatureAdapters() {
+  for (const SymbolTable::SignatureAdapter &a : symtab->signatureAdapters()) {
+    if (!a.adapter->isLive())
+      continue;
+    const WasmSignature &from = *a.adapter->signature; // the call site's
+    const WasmSignature &to = *a.target->signature;    // the definition's
+    std::string bodyContent;
+    {
+      raw_string_ostream os(bodyContent);
+      writeUleb128(os, 0, "num locals");
+      for (size_t i = 0; i < to.Params.size(); ++i) {
+        if (i < from.Params.size() &&
+            sameRegisterClass(from.Params[i], to.Params[i])) {
+          writeU8(os, WASM_OPCODE_LOCAL_GET, "local.get");
+          writeUleb128(os, i, "local index");
+          writeConvert(os, from.Params[i], to.Params[i]);
+        } else {
+          writeZero(os, to.Params[i]);
+        }
+      }
+      writeU8(os, WASM_OPCODE_CALL, "CALL");
+      writeUleb128(os, a.target->getFunctionIndex(), "function index");
+      if (to.Returns == from.Returns) {
+        // passed through
+      } else if (to.Returns.size() == 1 && from.Returns.size() == 1 &&
+                 sameRegisterClass(to.Returns[0], from.Returns[0])) {
+        writeConvert(os, to.Returns[0], from.Returns[0]);
+      } else {
+        for (size_t i = 0; i < to.Returns.size(); ++i)
+          writeU8(os, WASM_OPCODE_DROP, "DROP");
+        for (ValType t : from.Returns)
+          writeZero(os, t);
+      }
+      writeU8(os, WASM_OPCODE_END, "END");
+    }
+    createFunction(a.adapter, bodyContent);
+  }
+}
+
 // Create a wrapper around a function export which calls the
 // static constructors and destructors.
 void Writer::createCommandExportWrapper(uint32_t functionIndex,
@@ -1809,6 +1905,8 @@ void Writer::run() {
     createStartFunction();
 
     createCallCtorsFunction();
+
+    createSignatureAdapters(); // FIREBOX PATCH (firebox#8ZY)
 
     // Create export wrappers for commands if needed.
     //

@@ -4,9 +4,10 @@
 
 ## By default a direct call that disagrees with the shared definition is
 ## handled as against an object's (firebox#B16 L10): a warning, and a local
-## `unreachable` stub of the call site's signature; nothing is imported with a
-## type the definition does not have. A correctly typed caller in another
-## object still imports the definition, with its own type.
+## function of the call site's signature, an adapter that calls the imported
+## definition (firebox#8ZY); nothing is imported with a type the definition
+## does not have. A correctly typed caller in another object imports the same
+## definition, with its own type.
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-emscripten %p/Inputs/call-ret32-direct.s -o %t.good.o
 # RUN: wasm-ld --experimental-pic -pie -o %t.stub.wasm %t.o %t.lib.so 2>&1 | FileCheck --check-prefix=WARN %s
 # RUN: obj2yaml %t.stub.wasm | FileCheck --check-prefix=STUB %s
@@ -43,14 +44,16 @@ _start:
 # WARN: wasm-ld: warning: function signature mismatch: ret32
 # WARN: >>> defined as (f32) -> i64 in {{.*}}.o
 
+# STUB:        Field:           ret32
+# STUB-NEXT:   Kind:            FUNCTION
 # STUB-NOT:    Field:           ret32
-# STUB:        Name:            'signature_mismatch:ret32'
+# STUB:        Name:            'signature_adapter:ret32'
 
 # MIX:         Field:           ret32
 # MIX-NEXT:    Kind:            FUNCTION
 # MIX-NEXT:    SigIndex:        [[SIG:[0-9]+]]
 # MIX-NOT:     Field:           ret32
-# MIX:         Name:            'signature_mismatch:ret32'
+# MIX:         Name:            'signature_adapter:ret32'
 
 # ERROR: wasm-ld: error: function signature mismatch: ret32
 # ERROR: >>> defined as (f32) -> i64 in {{.*}}.o

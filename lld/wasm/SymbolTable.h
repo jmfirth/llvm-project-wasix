@@ -112,6 +112,19 @@ public:
                                   InputTable *global);
 
   void handleSymbolVariants();
+
+  // FIREBOX PATCH (firebox#8ZY): a call site whose declared signature differs
+  // from its function's definition calls the definition through an adapter
+  // (see SymbolTable::handleSymbolVariants). The Writer writes each adapter's
+  // body once function indices are known.
+  struct SignatureAdapter {
+    DefinedFunction *adapter;
+    FunctionSymbol *target;
+  };
+  ArrayRef<SignatureAdapter> signatureAdapters() const { return adapters; }
+  Symbol *getSignatureAdapterTarget(const Symbol *sym) const {
+    return adapterTargets.lookup(sym);
+  }
   void handleWeakUndefines();
   DefinedFunction *createUndefinedStub(const WasmSignature &sig);
 
@@ -124,6 +137,8 @@ private:
   InputFunction *replaceWithUnreachable(Symbol *sym, const WasmSignature &sig,
                                         StringRef debugName);
   void replaceWithUndefined(Symbol *sym);
+  void replaceWithAdapter(Symbol *sym, FunctionSymbol *target,
+                          StringRef debugName);
 
   TableSymbol *createDefinedIndirectFunctionTable(StringRef name);
   TableSymbol *createUndefinedIndirectFunctionTable(StringRef name);
@@ -138,6 +153,10 @@ private:
   // variants of the same symbol with different signatures.
   llvm::DenseMap<llvm::CachedHashStringRef, std::vector<Symbol *>> symVariants;
   llvm::DenseMap<WasmSignature, DefinedFunction *> stubFunctions;
+
+  // FIREBOX PATCH (firebox#8ZY): see SignatureAdapter.
+  llvm::SmallVector<SignatureAdapter, 0> adapters;
+  llvm::DenseMap<const Symbol *, FunctionSymbol *> adapterTargets;
 
   // FIREBOX PATCH (firebox#7JX): see addSharedReference. Each name, with the
   // first shared library that references it non-weakly (for --why-extract),

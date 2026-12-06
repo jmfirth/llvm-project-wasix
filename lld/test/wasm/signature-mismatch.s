@@ -67,7 +67,7 @@ ret32_address_main:
 # YAML-NEXT:     Name:            name
 # YAML-NEXT:     FunctionNames:
 # YAML-NEXT:       - Index:           0
-# YAML-NEXT:         Name:            'signature_mismatch:ret32'
+# YAML-NEXT:         Name:            'signature_adapter:ret32'
 # YAML-NEXT:       - Index:           1
 # YAML-NEXT:         Name:            _start
 # YAML-NEXT:       - Index:           2

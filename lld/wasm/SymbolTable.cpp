@@ -1155,6 +1155,82 @@ static bool canAdaptSignature(const WasmSignature &a, const WasmSignature &b) {
   return true;
 }
 
+// FIREBOX PATCH (firebox#J38): the Linux family's program entry. Linux's crt1
+// references `main`, whatever main's shape and whatever compiled it; the
+// family's start files reference __main_argc_argv(int, char **), which clang
+// defines for every C main it compiles (mangling main(int, char **) to it, and
+// giving the other shapes a thunk). A program has one main, as on Linux, and
+// it may define only `main`: a main clang gave no thunk (`char main(void)`, a
+// variadic main, an `alias` main), or one no clang C front end compiled (Rust's
+// #![no_main] with #[no_mangle] extern "C" fn main, assembly, LLVM IR). Here
+// the two names are resolved as Linux resolves its one.
+
+// An archive member that defines only `main` is extracted when the program
+// defines no main of either name, as crt1's reference to `main` extracts it.
+void SymbolTable::extractProgramMain() {
+  Symbol *entry = find("__main_argc_argv");
+  Symbol *main = find("main");
+  if (entry && entry->isUndefined() && !entry->isWeak() && main &&
+      main->isLazy())
+    cast<LazySymbol>(main)->extract();
+}
+
+// The program's main is the strongest definition of the two names; two strong
+// ones in different files are a duplicate main, as on Linux. Whichever name
+// does not reach the program's main is made an adapter to it (#8ZY's, by
+// main's actual signature), so the start file's __main_argc_argv and a call
+// to `main` by name both run it.
+void SymbolTable::resolveProgramMain() {
+  auto *entry = dyn_cast_or_null<FunctionSymbol>(find("__main_argc_argv"));
+  auto *main = dyn_cast_or_null<DefinedFunction>(find("main"));
+  if (!entry || !main || !entry->signature || !main->signature)
+    return;
+  if (entry->isUndefined()) {
+    replaceWithEntryAdapter(entry, main);
+    return;
+  }
+  auto *defined = dyn_cast<DefinedFunction>(entry);
+  if (!defined || !defined->getFile() || !main->getFile() ||
+      defined->getFile() == main->getFile())
+    return;
+  if (!main->isWeak() && !defined->isWeak()) {
+    if (!ctx.arg.allowMultipleDefinition)
+      error("duplicate symbol: main\n>>> defined in " +
+            toString(defined->getFile()) + "\n>>> defined in " +
+            toString(main->getFile()));
+    return;
+  }
+  if (!main->isWeak())
+    replaceWithEntryAdapter(entry, main);
+  else if (!defined->isWeak())
+    replaceWithEntryAdapter(main, defined);
+  // Two weak mains in different files: each name keeps its own.
+}
+
+// Unlike replaceWithAdapter's, this adapter keeps the name it replaces, global
+// and default visibility, so the start file and the export find it.
+void SymbolTable::replaceWithEntryAdapter(FunctionSymbol *sym,
+                                          FunctionSymbol *target) {
+  const WasmSignature *sig = sym->signature;
+  if (!canAdaptSignature(*sig, *target->signature)) {
+    error("main in " + toString(target->getFile()) + " has signature " +
+          toString(*target->signature) + ", which " + sym->getName() + " " +
+          toString(*sig) + " cannot call");
+    return;
+  }
+  StringRef name = sym->getName();
+  StringRef debugName = saver().save("main_adapter:" + name);
+  auto *func = make<SyntheticFunction>(*sig, name, debugName);
+  func->setBody(unreachableFn); // until the Writer writes the call
+  ctx.syntheticFunctions.emplace_back(func);
+  replaceSymbol<DefinedFunction>(sym, name, 0, nullptr, func);
+  sym->isUsedInRegularObj = true;
+  if (target->isShared())
+    target->isUsedInRegularObj = true;
+  adapters.push_back({cast<DefinedFunction>(sym), target});
+  adapterTargets[sym] = target;
+}
+
 void SymbolTable::replaceWithUndefined(Symbol *sym) {
   // Add a synthetic dummy for weak undefined functions.  These dummies will
   // be GC'd if not used as the target of any "call" instructions.
@@ -1221,13 +1297,33 @@ void SymbolTable::handleSymbolVariants() {
 
     // Find the one definition: a local one if any, else a shared library's
     // (firebox#B16 L10, the variant addSharedFunction registers).
+    //
+    // FIREBOX PATCH (firebox#J38): among local definitions of different
+    // signatures, a strong one prevails over a weak one, and two strong ones
+    // are a duplicate, as they are between definitions of one signature
+    // (shouldReplace) and as they are on ELF, where a symbol has no
+    // signature. Upstream took the first definition, weak or not, and every
+    // caller then reached it: a weak main(void) linked ahead of a strong
+    // `int main(int)` ran instead of it, and two strong definitions linked.
     FunctionSymbol *defined = nullptr;
     for (auto *symbol : variants) {
-      if (auto f = dyn_cast<DefinedFunction>(symbol)) {
+      auto *f = dyn_cast<DefinedFunction>(symbol);
+      if (!f)
+        continue;
+      if (!defined) {
         defined = f;
-        break;
+      } else if (defined->isWeak() && !f->isWeak()) {
+        defined = f;
+      } else if (!defined->isWeak() && !f->isWeak() &&
+                 !ctx.arg.allowMultipleDefinition) {
+        error("duplicate symbol: " + toString(*defined) +
+              "\n>>> defined in " + toString(defined->getFile()) +
+              "\n>>> defined in " + toString(f->getFile()));
       }
     }
+    // The prevailing definition is the one the name finds.
+    if (defined)
+      replace(symName, defined);
     if (!defined)
       for (auto *symbol : variants)
         if (auto f = dyn_cast<SharedFunctionSymbol>(symbol)) {

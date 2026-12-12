@@ -128,6 +128,10 @@ public:
   void handleWeakUndefines();
   DefinedFunction *createUndefinedStub(const WasmSignature &sig);
 
+  // FIREBOX PATCH (firebox#J38): see the definitions.
+  void extractProgramMain();
+  void resolveProgramMain();
+
 private:
   std::pair<Symbol *, bool> insert(StringRef name, const InputFile *file);
   std::pair<Symbol *, bool> insertName(StringRef name);
@@ -139,6 +143,7 @@ private:
   void replaceWithUndefined(Symbol *sym);
   void replaceWithAdapter(Symbol *sym, FunctionSymbol *target,
                           StringRef debugName);
+  void replaceWithEntryAdapter(FunctionSymbol *sym, FunctionSymbol *target);
 
   TableSymbol *createDefinedIndirectFunctionTable(StringRef name);
   TableSymbol *createUndefinedIndirectFunctionTable(StringRef name);

@@ -25,8 +25,9 @@
 // (wasm-main_argc_argv.c), the three-parameter form passes environ
 // (wasm-main-envp-firebox.c, #68Y), and the rest get the thunk tested here.
 // So an archive member defining main is extracted exactly when the program
-// has none. Other main shapes get no thunk and fail the link "undefined
-// symbol: main". Other wasm targets are unchanged.
+// has none. Other main shapes get no thunk; the family's linker gives them a
+// __main_argc_argv (lld/test/wasm/main-entry-firebox.s). Other wasm targets
+// are unchanged.
 
 #if defined(VOID)
 int main(void) { return 7; }

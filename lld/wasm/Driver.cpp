@@ -2700,6 +2700,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
             ctx.arg.entry);
   }
 
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::extractProgramMain.
+  if (ctx.arg.gnuDialect && !ctx.arg.relocatable && !ctx.arg.shared)
+    symtab->extractProgramMain();
+
   // If the user code defines a `__wasm_call_dtors` function, remember it so
   // that we can call it from the command export wrappers. Unlike
   // `__wasm_call_ctors` which we synthesize, `__wasm_call_dtors` is defined
@@ -2791,6 +2795,15 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   symtab->handleSymbolVariants();
   if (errorCount())
     return;
+
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::resolveProgramMain. After
+  // the variants, so `main` is its prevailing definition; before the exports,
+  // so a synthesized __main_argc_argv is exported as a compiled one is.
+  if (ctx.arg.gnuDialect && !ctx.arg.relocatable && !ctx.arg.shared) {
+    symtab->resolveProgramMain();
+    if (errorCount())
+      return;
+  }
 
   // Apply symbol renames for -wrap.
   if (!wrapped.empty())

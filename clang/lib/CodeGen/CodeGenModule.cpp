@@ -7864,11 +7864,13 @@ void CodeGenModule::EmitMainVoidAlias() {
     // The shapes: up to three parameters, `int argc, char **argv, char
     // **envp` in that order (Linux's third form passes environ, read at entry:
     // on Linux envp and environ are one array then, and envp does not follow a
-    // later setenv); `int main()`; and an int or void return (exit status 0).
-    // main(int, char **) itself is here under -ffreestanding, which does not
-    // mangle it. Any other main, such as `char main(void)` or
-    // `int main(int, ...)`, gets no thunk and fails the link
-    // "undefined symbol: main".
+    // later setenv); `int main()`; and an int or void return. A void main
+    // exits 0: C leaves its status unspecified, and on Linux it is whatever
+    // the return register held. main(int, char **) itself is here under
+    // -ffreestanding, which does not mangle it. Any other main, such as
+    // `char main(void)`, `int main(int, ...)` or an `alias` main, gets no
+    // thunk: the family's linker gives it a __main_argc_argv, as it does a
+    // main no clang C front end compiled (lld/wasm resolveProgramMain).
     //
     // The thunk has main's linkage and visibility, so a weak main gives a
     // weak __main_argc_argv that a strong main elsewhere replaces. It calls

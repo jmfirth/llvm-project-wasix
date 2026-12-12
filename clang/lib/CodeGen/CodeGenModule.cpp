@@ -7893,6 +7893,53 @@ void CodeGenModule::EmitMainVoidAlias() {
           B.CreateCall(F, {Thunk->getArg(0), Thunk->getArg(1), Envp});
       B.CreateRet(Call);
     }
+    // Firebox Linux (firebox#J38): every other main shape C accepts gets a
+    // __main_argc_argv too, so that one name is defined by every main, as
+    // `main` is on Linux. Linux's crt1 references `main`, and an archive
+    // member defining main is extracted exactly when the program has none;
+    // the family's start file references __main_argc_argv for the same
+    // purpose. Without this a main(void) defined only __main_void (and main,
+    // __original_main), so an archive's main(void) in a program with no main
+    // of its own was never extracted (libssh2's tests/librunner.a, bison's
+    // -ly), and a program's main(void) let the start file extract an
+    // archive's main(int, char **) it had no use for. The forms covered:
+    // no parameters, `int main()` included; one integer parameter (argc); and
+    // a void return, whose exit status is 0. The thunk has main's linkage and
+    // visibility, so a weak main gives a weak __main_argc_argv that a strong
+    // one elsewhere replaces. The call is never inlined: main stays the one
+    // copy of the program's body.
+    unsigned IntWidth = Context.getTargetInfo().getIntWidth();
+    if (getTriple().isFireboxLinux() && !F->isDeclaration() &&
+        !F->isVarArg() &&
+        (F->hasExternalLinkage() || F->hasWeakLinkage()) &&
+        (F->arg_size() == 0 ||
+         (F->arg_size() == 1 && F->getArg(0)->getType()->isIntegerTy())) &&
+        (F->getReturnType()->isIntegerTy(IntWidth) ||
+         F->getReturnType()->isVoidTy()) &&
+        !getModule().getNamedValue("__main_argc_argv")) {
+      llvm::LLVMContext &Ctx = getLLVMContext();
+      llvm::IntegerType *IntTy = llvm::Type::getIntNTy(Ctx, IntWidth);
+      auto *Ty = llvm::FunctionType::get(
+          IntTy, {IntTy, llvm::PointerType::get(Ctx, 0)}, false);
+      auto *Thunk = llvm::Function::Create(Ty, F->getLinkage(),
+                                           "__main_argc_argv", &getModule());
+      Thunk->setVisibility(F->getVisibility());
+      Thunk->setAttributes(llvm::AttributeList::get(
+          Ctx, llvm::AttributeList::FunctionIndex,
+          F->getAttributes().getFnAttrs()));
+      llvm::IRBuilder<> B(llvm::BasicBlock::Create(Ctx, "entry", Thunk));
+      llvm::SmallVector<llvm::Value *, 1> Args;
+      if (F->arg_size() == 1)
+        Args.push_back(B.CreateIntCast(Thunk->getArg(0),
+                                       F->getArg(0)->getType(),
+                                       /*isSigned=*/true));
+      llvm::CallInst *Call = B.CreateCall(F, Args);
+      Call->setIsNoInline();
+      B.CreateRet(F->getReturnType()->isVoidTy()
+                      ? static_cast<llvm::Value *>(
+                            llvm::ConstantInt::get(IntTy, 0))
+                      : Call);
+    }
   }
 }
 

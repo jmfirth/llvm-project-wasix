@@ -73,6 +73,20 @@ static void removeSections(const CommonConfig &Config, Object &Obj) {
     };
   }
 
+  // FIREBOX PATCH (firebox#GGY): --strip-unneeded removes what nothing that
+  // processes the file needs, as it does for ELF: debug sections always, and
+  // in a linked module the name section too, whose function names are the
+  // static symbol table strip-unneeded drops from an ELF executable or shared
+  // object (the exports, its .dynsym, stay). An object file keeps its linking
+  // and relocation sections, which linking it needs.
+  if (Config.StripUnneeded) {
+    bool IsObjectFile = llvm::any_of(Obj.Sections, isLinkerSection);
+    RemovePred = [RemovePred, IsObjectFile](const Section &Sec) {
+      return RemovePred(Sec) || isDebugSection(Sec) ||
+             (!IsObjectFile && isNameSection(Sec));
+    };
+  }
+
   if (Config.StripAll) {
     RemovePred = [RemovePred](const Section &Sec) {
       return RemovePred(Sec) || isDebugSection(Sec) || isLinkerSection(Sec) ||

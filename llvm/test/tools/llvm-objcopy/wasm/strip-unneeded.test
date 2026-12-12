@@ -1,0 +1,69 @@
+## --strip-unneeded removes what nothing that processes the file needs, as for
+## ELF (firebox#GGY): debug sections always, and in a linked module the name
+## section, its static symbol table (the exports stay, as .dynsym does). An
+## object file keeps its linking and relocation sections.
+# RUN: split-file %s %t
+# RUN: yaml2obj %t/linked.yaml -o %t/linked.wasm
+# RUN: llvm-objcopy --strip-unneeded %t/linked.wasm %t/linked.out
+# RUN: obj2yaml %t/linked.out | FileCheck %s --check-prefix=LINKED --implicit-check-not=Name:
+# RUN: llvm-strip --strip-unneeded %t/linked.wasm -o %t/linked.strip
+# RUN: cmp %t/linked.out %t/linked.strip
+# RUN: yaml2obj %t/object.yaml -o %t/object.o
+# RUN: llvm-objcopy --strip-unneeded %t/object.o %t/object.out
+# RUN: obj2yaml %t/object.out | FileCheck %s --check-prefix=OBJECT --implicit-check-not=.debug_info
+
+# LINKED:      - Type: CUSTOM
+# LINKED-NEXT:   Name: dylink.0
+# LINKED:      - Type: TYPE
+# LINKED:      - Type: CUSTOM
+# LINKED-NEXT:   Name: .objcopy.removed
+# LINKED:      - Type: CUSTOM
+# LINKED-NEXT:   Name: .objcopy.removed
+# LINKED:      - Type: CUSTOM
+# LINKED-NEXT:   Name: firebox.soname
+
+# OBJECT:      Name: linking
+# OBJECT:      Name: .objcopy.removed
+
+#--- linked.yaml
+--- !WASM
+FileHeader:
+  Version: 0x00000001
+Sections:
+  - Type: CUSTOM
+    Name: dylink.0
+    MemorySize: 0
+    MemoryAlignment: 0
+    TableSize: 0
+    TableAlignment: 0
+    Needed: []
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: []
+        ReturnTypes: []
+  - Type: CUSTOM
+    Name: .debug_info
+    Payload: DEADBEEF
+  - Type: CUSTOM
+    Name: name
+    FunctionNames: []
+  - Type: CUSTOM
+    Name: firebox.soname
+    Payload: 03666F6F
+#--- object.yaml
+--- !WASM
+FileHeader:
+  Version: 0x00000001
+Sections:
+  - Type: TYPE
+    Signatures:
+      - Index: 0
+        ParamTypes: []
+        ReturnTypes: []
+  - Type: CUSTOM
+    Name: linking
+    Version: 2
+  - Type: CUSTOM
+    Name: .debug_info
+    Payload: DEADBEEF

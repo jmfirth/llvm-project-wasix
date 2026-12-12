@@ -7849,91 +7849,79 @@ void CodeGenModule::EmitMainVoidAlias() {
       auto *GA = llvm::GlobalAlias::create("__main_void", F);
       GA->setVisibility(llvm::GlobalValue::HiddenVisibility);
     }
-    // Firebox Linux (firebox#68Y) accepts Linux's third main form,
-    // `int main(int argc, char **argv, char **envp)`, where envp is the
-    // environment, environ. Its libc calls a program's arguments-taking main
-    // as __main_argc_argv(argc, argv), the name the two-parameter form is
-    // mangled to (Mangle.cpp); a three-parameter main keeps the name `main`,
-    // so it gets a __main_argc_argv of its own that supplies the third
-    // argument. Without it the program linked, then failed at load with
-    // `undefined symbol: __main_argc_argv` (the libc provider's start path
-    // imports it); with it, a missing or mistyped main fails the link.
-    // environ is read at entry: on Linux envp and environ are one array then,
-    // and envp does not follow a later setenv, as here.
-    if (getTriple().isFireboxLinux() && !F->isDeclaration() &&
-        F->arg_size() == 3 && !F->isVarArg() &&
-        F->getArg(1)->getType()->isPointerTy() &&
-        F->getArg(2)->getType()->isPointerTy() &&
-        F->getReturnType()->isIntegerTy(
-            Context.getTargetInfo().getIntWidth()) &&
-        !getModule().getNamedValue("__main_argc_argv")) {
-      llvm::Type *PtrTy = F->getArg(2)->getType();
-      auto *Ty = llvm::FunctionType::get(
-          F->getReturnType(),
-          {F->getArg(0)->getType(), F->getArg(1)->getType()}, false);
-      auto *Thunk = llvm::Function::Create(
-          Ty, llvm::GlobalValue::ExternalLinkage, "__main_argc_argv",
-          &getModule());
-      Thunk->setAttributes(llvm::AttributeList::get(
-          getLLVMContext(), llvm::AttributeList::FunctionIndex,
-          F->getAttributes().getFnAttrs()));
-      // A declaration the program already made (`extern char **environ;`)
-      // is reused, so the name is not uniqued away from libc's.
-      llvm::Constant *Environ = getModule().getNamedValue("environ");
-      if (!Environ)
-        Environ = new llvm::GlobalVariable(
-            getModule(), PtrTy, /*isConstant=*/false,
-            llvm::GlobalValue::ExternalLinkage, nullptr, "environ");
-      llvm::IRBuilder<> B(
-          llvm::BasicBlock::Create(getLLVMContext(), "entry", Thunk));
-      llvm::Value *Envp = B.CreateAlignedLoad(
-          PtrTy, Environ,
-          getDataLayout().getABITypeAlign(PtrTy), "envp");
-      llvm::CallInst *Call =
-          B.CreateCall(F, {Thunk->getArg(0), Thunk->getArg(1), Envp});
-      B.CreateRet(Call);
-    }
-    // Firebox Linux (firebox#J38): every other main shape C accepts gets a
-    // __main_argc_argv too, so that one name is defined by every main, as
-    // `main` is on Linux. Linux's crt1 references `main`, and an archive
-    // member defining main is extracted exactly when the program has none;
-    // the family's start file references __main_argc_argv for the same
-    // purpose. Without this a main(void) defined only __main_void (and main,
-    // __original_main), so an archive's main(void) in a program with no main
-    // of its own was never extracted (libssh2's tests/librunner.a, bison's
-    // -ly), and a program's main(void) let the start file extract an
-    // archive's main(int, char **) it had no use for. The forms covered:
-    // no parameters, `int main()` included; one integer parameter (argc); and
-    // a void return, whose exit status is 0. The thunk has main's linkage and
-    // visibility, so a weak main gives a weak __main_argc_argv that a strong
-    // one elsewhere replaces. The call is never inlined: main stays the one
-    // copy of the program's body.
+    // Firebox Linux (firebox#68Y, #J38): a main of any shape listed below
+    // defines __main_argc_argv(int argc, char **argv), the one name the
+    // family's start file references, as Linux's crt1 references `main`. So
+    // an archive member defining main is extracted exactly when the program
+    // has none, as on Linux. Only main(int, char **) is mangled to that name
+    // (Mangle.cpp), and only in a hosted TU; every other main keeps the name
+    // `main` and gets a thunk. Without it a main(void) defined only
+    // __main_void (and main, __original_main), so an archive's main(void) in
+    // a program with no main of its own was never extracted (libssh2's
+    // tests/librunner.a, bison's -ly), and a program's main(void) let the
+    // start file extract an archive's main(int, char **) it had no use for.
+    //
+    // The shapes: up to three parameters, `int argc, char **argv, char
+    // **envp` in that order (Linux's third form passes environ, read at entry:
+    // on Linux envp and environ are one array then, and envp does not follow a
+    // later setenv); `int main()`; and an int or void return (exit status 0).
+    // main(int, char **) itself is here under -ffreestanding, which does not
+    // mangle it. Any other main, such as `char main(void)` or
+    // `int main(int, ...)`, gets no thunk and fails the link
+    // "undefined symbol: main".
+    //
+    // The thunk has main's linkage and visibility, so a weak main gives a
+    // weak __main_argc_argv that a strong main elsewhere replaces. It calls
+    // this TU's main through a TU-local alias: a call by the name `main`
+    // could bind to another object's `main` of a different shape. The call
+    // is never inlined, so main stays the one copy of the program's body.
+    // Only the target attributes are copied: main's others, such as
+    // `wasm-export-name`, belong to main alone.
     unsigned IntWidth = Context.getTargetInfo().getIntWidth();
-    if (getTriple().isFireboxLinux() && !F->isDeclaration() &&
-        !F->isVarArg() &&
+    bool Shape = F->arg_size() <= 3 && !F->isVarArg() &&
+                 (F->getReturnType()->isIntegerTy(IntWidth) ||
+                  F->getReturnType()->isVoidTy());
+    for (unsigned I = 0; Shape && I < F->arg_size(); ++I) {
+      llvm::Type *T = F->getArg(I)->getType();
+      Shape = I == 0 ? T->isIntegerTy() : T->isPointerTy();
+    }
+    if (getTriple().isFireboxLinux() && Shape && !F->isDeclaration() &&
         (F->hasExternalLinkage() || F->hasWeakLinkage()) &&
-        (F->arg_size() == 0 ||
-         (F->arg_size() == 1 && F->getArg(0)->getType()->isIntegerTy())) &&
-        (F->getReturnType()->isIntegerTy(IntWidth) ||
-         F->getReturnType()->isVoidTy()) &&
         !getModule().getNamedValue("__main_argc_argv")) {
       llvm::LLVMContext &Ctx = getLLVMContext();
       llvm::IntegerType *IntTy = llvm::Type::getIntNTy(Ctx, IntWidth);
-      auto *Ty = llvm::FunctionType::get(
-          IntTy, {IntTy, llvm::PointerType::get(Ctx, 0)}, false);
-      auto *Thunk = llvm::Function::Create(Ty, F->getLinkage(),
-                                           "__main_argc_argv", &getModule());
+      llvm::PointerType *PtrTy = llvm::PointerType::get(Ctx, 0);
+      auto *Thunk = llvm::Function::Create(
+          llvm::FunctionType::get(IntTy, {IntTy, PtrTy}, false),
+          F->getLinkage(), "__main_argc_argv", &getModule());
       Thunk->setVisibility(F->getVisibility());
-      Thunk->setAttributes(llvm::AttributeList::get(
-          Ctx, llvm::AttributeList::FunctionIndex,
-          F->getAttributes().getFnAttrs()));
+      llvm::AttrBuilder Attrs(Ctx);
+      for (llvm::StringRef Kind : {"target-cpu", "target-features", "tune-cpu"})
+        if (F->hasFnAttribute(Kind))
+          Attrs.addAttribute(F->getFnAttribute(Kind));
+      Thunk->addFnAttrs(Attrs);
+      auto *Body = llvm::GlobalAlias::create(
+          llvm::GlobalValue::InternalLinkage, "__main_argc_argv.body", F);
       llvm::IRBuilder<> B(llvm::BasicBlock::Create(Ctx, "entry", Thunk));
-      llvm::SmallVector<llvm::Value *, 1> Args;
-      if (F->arg_size() == 1)
+      llvm::SmallVector<llvm::Value *, 3> Args;
+      if (F->arg_size() >= 1)
         Args.push_back(B.CreateIntCast(Thunk->getArg(0),
                                        F->getArg(0)->getType(),
                                        /*isSigned=*/true));
-      llvm::CallInst *Call = B.CreateCall(F, Args);
+      if (F->arg_size() >= 2)
+        Args.push_back(Thunk->getArg(1));
+      if (F->arg_size() == 3) {
+        // A declaration the program already made (`extern char **environ;`)
+        // is reused, so the name is not uniqued away from libc's.
+        llvm::Constant *Environ = getModule().getNamedValue("environ");
+        if (!Environ)
+          Environ = new llvm::GlobalVariable(
+              getModule(), PtrTy, /*isConstant=*/false,
+              llvm::GlobalValue::ExternalLinkage, nullptr, "environ");
+        Args.push_back(B.CreateAlignedLoad(
+            PtrTy, Environ, getDataLayout().getABITypeAlign(PtrTy), "envp"));
+      }
+      llvm::CallInst *Call = B.CreateCall(F->getFunctionType(), Body, Args);
       Call->setIsNoInline();
       B.CreateRet(F->getReturnType()->isVoidTy()
                       ? static_cast<llvm::Value *>(

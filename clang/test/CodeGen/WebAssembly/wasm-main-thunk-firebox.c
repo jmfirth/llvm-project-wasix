@@ -10,14 +10,23 @@
 // RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -DDECL %s | FileCheck %s --check-prefix=NONE
 // RUN: %clang_cc1 -triple wasm32-unknown-wasi -emit-llvm -o - -DVOID %s | FileCheck %s --check-prefix=NONE
 // RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -O2 -DBODY %s | FileCheck %s --check-prefix=OPT
+// RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -ffreestanding -DARGV %s | FileCheck %s --check-prefix=FREE
+// RUN: %clang_cc1 -triple wasm64-unknown-linux-muslfirebox -emit-llvm -o - -ffreestanding -DARGV %s | FileCheck %s --check-prefix=FREE
+// RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -DARGV %s | FileCheck %s --check-prefix=HOSTED
+// RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -target-cpu generic -target-feature +bulk-memory -DEXPORT %s | FileCheck %s --check-prefix=ATTRS
+// RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -DCHARRET %s | FileCheck %s --check-prefix=NONE
+// RUN: %clang_cc1 -triple wasm64-unknown-linux-muslfirebox -emit-llvm -o - -Wno-main-return-type -DLONGRET %s | FileCheck %s --check-prefix=NONE
+// RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -Wno-main -DVARIADIC %s | FileCheck %s --check-prefix=NONE
 
-// firebox#J38: on Firebox Linux every main shape C accepts defines
-// __main_argc_argv, the one name the family's start file references, as
-// Linux's crt1 references `main`. The two-parameter form is mangled to it
-// (wasm-main_argc_argv.c), the three-parameter form gets an envp thunk
+// firebox#J38: on Firebox Linux a main of up to three parameters (int argc,
+// char **argv, char **envp) returning int or void defines __main_argc_argv,
+// the one name the family's start file references, as Linux's crt1
+// references `main`. The hosted two-parameter form is mangled to it
+// (wasm-main_argc_argv.c), the three-parameter form passes environ
 // (wasm-main-envp-firebox.c, #68Y), and the rest get the thunk tested here.
-// So an archive member defining any main is extracted exactly when the
-// program has none. Other wasm targets are unchanged.
+// So an archive member defining main is extracted exactly when the program
+// has none. Other main shapes get no thunk and fail the link "undefined
+// symbol: main". Other wasm targets are unchanged.
 
 #if defined(VOID)
 int main(void) { return 7; }
@@ -32,6 +41,16 @@ __attribute__((weak)) int main(void) { return 7; }
 #elif defined(BODY)
 int f(void);
 int main(void) { return f() + f(); }
+#elif defined(ARGV)
+int main(int argc, char **argv) { return argv[argc - 1] != 0; }
+#elif defined(EXPORT)
+__attribute__((export_name("entry"))) int main(void) { return 7; }
+#elif defined(CHARRET)
+char main(void) { return 7; }
+#elif defined(LONGRET)
+long main(void) { return 7; }
+#elif defined(VARIADIC)
+int main(int argc, ...) { return argc; }
 #elif defined(DECL)
 int main(void);
 int call(void) { return main(); }
@@ -40,38 +59,59 @@ int call(void) { return main(); }
 // The zero-parameter form keeps __main_void, which the start file calls
 // directly, so argv is not marshalled for a main that takes none.
 // VOID: @__main_void = hidden alias i32 (), ptr @main
+// The thunk calls this TU's main through a TU-local alias, never by the name
+// `main`, which could bind to another object's main of another shape.
+// THUNK0: @__main_argc_argv.body = internal alias i32 (), ptr @main
 // THUNK0: define {{.*}}i32 @main()
 // THUNK0: define i32 @__main_argc_argv(i32 %0, ptr %1)
 // THUNK0-NEXT: entry:
-// THUNK0-NEXT: %2 = call i32 @main() #[[NOINLINE:[0-9]+]]
+// THUNK0-NEXT: %2 = call i32 @__main_argc_argv.body() #[[NOINLINE:[0-9]+]]
 // THUNK0-NEXT: ret i32 %2
 // THUNK0: attributes #[[NOINLINE]] = { noinline }
 
 // ONE: define i32 @main(i32 noundef %argc)
 // ONE: define i32 @__main_argc_argv(i32 %0, ptr %1)
 // ONE-NEXT: entry:
-// ONE-NEXT: %2 = call i32 @main(i32 %0)
+// ONE-NEXT: %2 = call i32 @__main_argc_argv.body(i32 %0)
 // ONE-NEXT: ret i32 %2
 
 // VOIDRET: define void @main()
 // VOIDRET: define i32 @__main_argc_argv(i32 %0, ptr %1)
 // VOIDRET-NEXT: entry:
-// VOIDRET-NEXT: call void @main()
+// VOIDRET-NEXT: call void @__main_argc_argv.body()
 // VOIDRET-NEXT: ret i32 0
 
 // A weak main gives a weak __main_argc_argv, which a strong main elsewhere
 // replaces, as it replaces the weak main.
+// WEAK: @__main_argc_argv.body = internal alias i32 (), ptr @main
 // WEAK: define weak i32 @main()
 // WEAK: define weak i32 @__main_argc_argv(i32 %0, ptr %1)
+// WEAK-NEXT: entry:
+// WEAK-NEXT: call i32 @__main_argc_argv.body()
 
 // HIDDEN: define hidden i32 @main()
 // HIDDEN: define hidden i32 @__main_argc_argv(i32 %0, ptr %1)
 
 // NONE-NOT: define {{.*}}@__main_argc_argv
 
+// -ffreestanding does not mangle main(int, char **), so it gets the thunk.
+// FREE: define i32 @main(i32 noundef %argc, ptr noundef %argv)
+// FREE: define i32 @__main_argc_argv(i32 %0, ptr %1)
+// FREE-NEXT: entry:
+// FREE-NEXT: %2 = call i32 @__main_argc_argv.body(i32 %0, ptr %1)
+// FREE-NEXT: ret i32 %2
+// HOSTED: define i32 @__main_argc_argv(i32 noundef %argc, ptr noundef %argv)
+// HOSTED-NOT: __main_argc_argv.body
+
+// Only the target attributes go onto the thunk: main's export name is main's.
+// ATTRS: define i32 @main() #[[MAIN:[0-9]+]]
+// ATTRS: define i32 @__main_argc_argv(i32 %0, ptr %1) #[[THUNK:[0-9]+]]
+// ATTRS-DAG: attributes #[[MAIN]] = { {{.*}}"wasm-export-name"="entry" }
+// ATTRS-DAG: attributes #[[THUNK]] = { "target-cpu"="generic" "target-features"="{{[^"]*}}" }
+
 // The call is never inlined: main stays the program's one copy of its body.
 // OPT: define {{.*}}i32 @__main_argc_argv(
 // OPT-NEXT: entry:
-// OPT-NEXT: %{{.*}} = tail call {{.*}}i32 @main()
+// OPT-NEXT: %{{.*}} = tail call {{.*}}i32 @__main_argc_argv.body()
 // OPT-NOT: call {{.*}}@f()
 // OPT: }

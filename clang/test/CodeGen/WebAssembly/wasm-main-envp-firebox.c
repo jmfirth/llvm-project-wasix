@@ -27,8 +27,9 @@ int main(int argc, char **argv, char **envp) { return envp[0] != 0; }
 // CHECK-NEXT: entry:
 // W32-NEXT: %envp = load ptr, ptr @environ, align 4
 // W64-NEXT: %envp = load ptr, ptr @environ, align 8
-// CHECK-NEXT: %2 = call i32 @main(i32 %0, ptr %1, ptr %envp)
+// CHECK-NEXT: %2 = call i32 @__main_argc_argv.body(i32 %0, ptr %1, ptr %envp) #[[NOINLINE:[0-9]+]]
 // CHECK-NEXT: ret i32 %2
+// CHECK: attributes #[[NOINLINE]] = { noinline }
 
 // LEGACY: define i32 @main(i32 noundef %argc, ptr noundef %argv, ptr noundef %envp)
 // LEGACY-NOT: __main_argc_argv

@@ -318,6 +318,12 @@ def firebox_refuse_legacy_members: JJ<"firebox-refuse-legacy-members=">,
   Flags<[HelpHidden]>, MetaVarName<"<sysroot>">,
   HelpText<"Fail on an archive member from a legacy-family library directory">;
 
+// FIREBOX PATCH (firebox#J38): the clang driver passes it on a Firebox Linux
+// link that is not -shared or -r; the family's dialect implies it. See
+// SymbolTable::reconcileProgramMain.
+def firebox_linux_main: FF<"firebox-linux-main">, Flags<[HelpHidden]>,
+  HelpText<"Resolve main and __main_argc_argv as one program main, as the Firebox Linux start files reference it">;
+
 defm check_features: BB<"check-features",
     "Check feature compatibility of linked objects (default)",
     "Ignore feature compatibility of linked objects">;

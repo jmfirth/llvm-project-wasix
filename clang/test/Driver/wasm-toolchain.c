@@ -357,7 +357,7 @@
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_PIE %s
 // FBX_PIE: "-cc1" {{.*}} "-pic-level" "2" "-pic-is-pie" {{.*}} "-target-feature" "+atomics" {{.*}} "-o" "[[temp:[^"]*]]"
-// FBX_PIE: wasm-ld{{.*}}" "-m" "wasm32" "-pie" "--experimental-pic" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "--export-dynamic" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox" "Scrt1.o" "[[temp]]" "--shared-memory" "-lc" "{{.*[/\\]}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
+// FBX_PIE: wasm-ld{{.*}}" "-m" "wasm32" "-pie" "--experimental-pic" {{.*}} "--firebox-linux-main" "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "--export-dynamic" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox" "Scrt1.o" "[[temp]]" "--shared-memory" "-lc" "{{.*[/\\]}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
 // FBX_PIE-NOT: libc.musl
 // FBX_PIE-NOT: "-lc"
 // FBX_PIE-NOT: "-lpthread"
@@ -367,7 +367,7 @@
 // A non-PIE main fixes its table base past SIG_DFL/SIG_IGN/SIG_HOLD.
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -no-pie %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_NOPIE %s
-// FBX_NOPIE: wasm-ld{{.*}}" "-m" "wasm32" "--table-base=3" {{.*}} "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "crt1.o" "{{[^"]*}}" "--shared-memory" "-lc"
+// FBX_NOPIE: wasm-ld{{.*}}" "-m" "wasm32" "--table-base=3" {{.*}} "--firebox-linux-main" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "crt1.o" "{{[^"]*}}" "--shared-memory" "-lc"
 // FBX_NOPIE-NOT: "-pie"
 
 // A shared object links no start file and names the provider once.
@@ -411,7 +411,7 @@
 // RUN: touch %t/lib/wasm32-linux-muslfirebox/static/crt1.o
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -static %s -lc 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_STATIC %s
-// FBX_STATIC: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "-z" "stack-size=8388608" "--export-table" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/static" "-L[[SYSROOT]]/lib/wasm32-linux-muslfirebox" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/crt1.o" {{.*}} "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/libc.a"
+// FBX_STATIC: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3" {{.*}} "--firebox-linux-main" "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "-z" "stack-size=8388608" "--export-table" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/static" "-L[[SYSROOT]]/lib/wasm32-linux-muslfirebox" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/crt1.o" {{.*}} "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/libc.a"
 // FBX_STATIC-NOT: libc.musl
 // FBX_STATIC-NOT: "-lc"
 // FBX_STATIC-NOT: libc.a"
@@ -504,11 +504,12 @@
 // FIREBOX_LINK_RECORD_DIR, FIREBOX_LINK_BUILD_ID and FIREBOX_LINK_RECORD_PACKAGE
 // itself, so the driver adds no record flag and no job of its own after the
 // link, ever: a failed link would never reach one. With the record directory unset (every
-// user's build) it adds no Firebox flag at all.
+// user's build) it adds no recording flag at all. (--firebox-linux-main, on every
+// program link, is not one: see FBX_PIE.)
 // RUN: env -u FIREBOX_LINK_RECORD_DIR -u FIREBOX_LINK_RECORD_PACKAGE \
 // RUN:   %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_REC_OFF %s
-// FBX_REC_OFF-NOT: "--firebox-
+// FBX_REC_OFF-NOT: "--firebox-refuse-legacy-members
 // FBX_REC_OFF-NOT: --why-extract
 // FBX_REC_OFF-NOT: "-Map
 

@@ -128,8 +128,13 @@ public:
   void handleWeakUndefines();
   DefinedFunction *createUndefinedStub(const WasmSignature &sig);
 
-  // FIREBOX PATCH (firebox#J38): see the definitions.
+  // FIREBOX PATCH (firebox#J38): the program's main, under the start file's
+  // name and Linux's (see the definitions). extractProgramMain and
+  // reconcileProgramMain run before LTO, adaptDemotedMain after it and before
+  // handleSymbolVariants, and resolveProgramMain after that.
   void extractProgramMain();
+  void reconcileProgramMain();
+  void adaptDemotedMain();
   void resolveProgramMain();
 
 private:
@@ -144,6 +149,8 @@ private:
   void replaceWithAdapter(Symbol *sym, FunctionSymbol *target,
                           StringRef debugName);
   void replaceWithEntryAdapter(FunctionSymbol *sym, FunctionSymbol *target);
+  DefinedFunction *prevailingFunction(StringRef name);
+  void demoteFunction(StringRef name);
 
   TableSymbol *createDefinedIndirectFunctionTable(StringRef name);
   TableSymbol *createUndefinedIndirectFunctionTable(StringRef name);
@@ -158,6 +165,11 @@ private:
   // variants of the same symbol with different signatures.
   llvm::DenseMap<llvm::CachedHashStringRef, std::vector<Symbol *>> symVariants;
   llvm::DenseMap<WasmSignature, DefinedFunction *> stubFunctions;
+
+  // FIREBOX PATCH (firebox#J38): see InputFile::linkOrder and
+  // reconcileProgramMain.
+  uint32_t nextLinkOrder = 0;
+  bool mainDemoted = false;
 
   // FIREBOX PATCH (firebox#8ZY): see SignatureAdapter.
   llvm::SmallVector<SignatureAdapter, 0> adapters;

@@ -314,6 +314,12 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
         CmdArgs.push_back(
             Args.MakeArgString(Twine("--export-if-defined=") + Name));
     }
+    // A program has one main, as on Linux (firebox#J38): wasm-ld resolves
+    // `main` and the start file's __main_argc_argv as that one name, and
+    // gives a main that defines only `main` (Rust's #![no_main], assembly, a
+    // C main clang gives no thunk) a __main_argc_argv that calls it.
+    if (!IsShared && !IsRelocatable)
+      CmdArgs.push_back("--firebox-linux-main");
     if (IsPIE || IsStatic) {
       // A main imports the process's one shared memory, which every module of
       // the process shares (a PIE without it fails to load; a -static main

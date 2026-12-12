@@ -62,6 +62,9 @@ void SymbolTable::addFile(InputFile *file, StringRef symName) {
   if (ctx.arg.trace)
     message(toString(file));
 
+  // FIREBOX PATCH (firebox#J38): see InputFile::linkOrder.
+  file->linkOrder = nextLinkOrder++;
+
   // LLVM bitcode file
   if (auto *f = dyn_cast<BitcodeFile>(file)) {
     // This order, first adding to `bitcodeFiles` and then parsing is necessary.
@@ -96,6 +99,7 @@ std::vector<ObjFile *> SymbolTable::compileBitcodeFiles() {
   std::vector<ObjFile *> outputs;
   for (auto &file : lto->compile()) {
     auto *obj = cast<ObjFile>(file);
+    obj->linkOrder = nextLinkOrder++; // FIREBOX PATCH (firebox#J38)
     obj->parse(true);
     ctx.objectFiles.push_back(obj);
     outputs.push_back(obj);
@@ -496,7 +500,12 @@ Symbol *SymbolTable::addDefinedFunction(StringRef name, uint32_t flags,
     if (getFunctionVariant(s, &function->signature, file, &variant))
       // New variant, always replace
       replaceSym(variant);
-    else if (shouldReplace(s, file, flags))
+    // FIREBOX PATCH (firebox#J38): the variant of this signature decides,
+    // not the primary symbol (of another signature): upstream asked whether
+    // the primary gives way, so a strong definition silently replaced a
+    // strong one of its own signature whenever a weak definition of another
+    // signature had been linked between them.
+    else if (shouldReplace(variant, file, flags))
       // Variant already exists, replace it after checking shouldReplace
       replaceSym(variant);
 
@@ -983,6 +992,15 @@ void SymbolTable::addLazy(StringRef name, InputFile *file) {
     return;
   }
 
+  // FIREBOX PATCH (firebox#J38): the start file's reference to
+  // __main_argc_argv stands for Linux crt1's reference to `main`, which a
+  // program that defines `main` satisfies (see extractProgramMain). So an
+  // archive's main is not extracted for it then, as on Linux; the program's
+  // own main gets a __main_argc_argv (resolveProgramMain).
+  if (ctx.arg.programMain && name == "__main_argc_argv")
+    if (Symbol *main = find("main"); main && main->isDefined())
+      return;
+
   LLVM_DEBUG(dbgs() << "replacing existing undefined\n");
   const InputFile *oldFile = s->getFile();
   LazySymbol(name, 0, file).extract();
@@ -1155,15 +1173,79 @@ static bool canAdaptSignature(const WasmSignature &a, const WasmSignature &b) {
   return true;
 }
 
+// FIREBOX PATCH (firebox#J38): the order in which a definition's file joined
+// the link (SymbolTable::addFile), the order ELF resolves symbols in. A
+// synthetic definition has no file and comes last.
+static uint32_t linkOrder(const Symbol *sym) {
+  return sym->getFile() ? sym->getFile()->linkOrder : UINT32_MAX;
+}
+
+// FIREBOX PATCH (firebox#J38): whether definition `a` prevails over definition
+// `b` of one name, as ELF resolves them: a strong one over a weak one, else
+// the one whose file joined the link first. (Two strong ones are a duplicate,
+// which the caller reports; with --allow-multiple-definition the first one
+// prevails, as on ELF.)
+static bool prevailsOver(const Symbol *a, const Symbol *b) {
+  if (a->isWeak() != b->isWeak())
+    return !a->isWeak();
+  return linkOrder(a) < linkOrder(b);
+}
+
+// FIREBOX PATCH (firebox#J38): the function definition `name` resolves to
+// among all its signature variants (handleSymbolVariants picks the same one),
+// or null. Before LTO a bitcode definition counts.
+DefinedFunction *SymbolTable::prevailingFunction(StringRef name) {
+  DefinedFunction *best = nullptr;
+  auto consider = [&](Symbol *sym) {
+    auto *f = dyn_cast_or_null<DefinedFunction>(sym);
+    if (f && (!best || prevailsOver(f, best)))
+      best = f;
+  };
+  auto it = symVariants.find(CachedHashStringRef(name));
+  if (it != symVariants.end())
+    for (Symbol *sym : it->second)
+      consider(sym);
+  else
+    consider(find(name));
+  return best;
+}
+
+// FIREBOX PATCH (firebox#J38): every definition of `name`, of any signature,
+// becomes a reference with no file, so the files that defined it no longer
+// define the program's `name`. LTO treats a bitcode one as not prevailing
+// (BitcodeCompiler::add compares the symbol's file) and drops it.
+void SymbolTable::demoteFunction(StringRef name) {
+  auto demote = [&](Symbol *sym) {
+    if (auto *f = dyn_cast_or_null<DefinedFunction>(sym))
+      replaceSymbol<UndefinedFunction>(f, name, std::nullopt, std::nullopt, 0,
+                                       nullptr, f->signature);
+  };
+  auto it = symVariants.find(CachedHashStringRef(name));
+  if (it != symVariants.end())
+    for (Symbol *sym : it->second)
+      demote(sym);
+  else
+    demote(find(name));
+}
+
 // FIREBOX PATCH (firebox#J38): the Linux family's program entry. Linux's crt1
-// references `main`, whatever main's shape and whatever compiled it; the
-// family's start files reference __main_argc_argv(int, char **), which clang
-// defines for every C main it compiles (mangling main(int, char **) to it, and
-// giving the other shapes a thunk). A program has one main, as on Linux, and
-// it may define only `main`: a main clang gave no thunk (`char main(void)`, a
-// variadic main, an `alias` main), or one no clang C front end compiled (Rust's
-// #![no_main] with #[no_mangle] extern "C" fn main, assembly, LLVM IR). Here
-// the two names are resolved as Linux resolves its one.
+// references `main`, whatever main's shape and whatever compiled it, and a
+// program has one main. The family's start files reference
+// __main_argc_argv(int, char **) instead, which clang defines for the C mains
+// it compiles: main(int, char **) is mangled to it, and the other shapes get a
+// thunk to their own TU's main. So a program's main is defined under one name
+// or both, and the two names are resolved here as Linux resolves its one:
+// - a main that defines only `main` (Rust's #![no_main] with #[no_mangle]
+//   extern "C" fn main, assembly, LLVM IR, a C main clang gives no thunk such
+//   as `char main(void)` or an `alias` main) gets a __main_argc_argv that calls
+//   it (resolveProgramMain);
+// - when the prevailing definitions of the two names come from different
+//   files, the program's main is the one that prevails as ELF resolves `main`
+//   (prevailsOver), two strong ones are a duplicate main, and the other name
+//   is demoted here and later made an adapter to it.
+// This runs before LTO, which sees the outcome: a demoted bitcode definition
+// does not prevail and is dropped, and the definition the adapter will call
+// is kept. (After LTO the two definitions could sit in one LTO object.)
 
 // An archive member that defines only `main` is extracted when the program
 // defines no main of either name, as crt1's reference to `main` extracts it.
@@ -1175,36 +1257,69 @@ void SymbolTable::extractProgramMain() {
     cast<LazySymbol>(main)->extract();
 }
 
-// The program's main is the strongest definition of the two names; two strong
-// ones in different files are a duplicate main, as on Linux. Whichever name
-// does not reach the program's main is made an adapter to it (#8ZY's, by
-// main's actual signature), so the start file's __main_argc_argv and a call
-// to `main` by name both run it.
+void SymbolTable::reconcileProgramMain() {
+  Symbol *entryRef = find("__main_argc_argv");
+  DefinedFunction *main = prevailingFunction("main");
+  if (!entryRef || !main)
+    return;
+  DefinedFunction *entry = prevailingFunction("__main_argc_argv");
+  if (!entry) {
+    // __main_argc_argv will call it; LTO must keep it.
+    main->isUsedInRegularObj = true;
+    return;
+  }
+  if (entry->getFile() == main->getFile())
+    return;
+  if (!entry->isWeak() && !main->isWeak() &&
+      !ctx.arg.allowMultipleDefinition) {
+    const Symbol *first = prevailsOver(entry, main) ? entry : main;
+    const Symbol *second = first == entry ? main : entry;
+    errorOrWarn("duplicate symbol: main\n>>> defined in " +
+                toString(first->getFile()) + "\n>>> defined in " +
+                toString(second->getFile()));
+    return;
+  }
+  if (prevailsOver(entry, main)) {
+    entry->isUsedInRegularObj = true;
+    demoteFunction("main");
+    mainDemoted = true;
+  } else {
+    main->isUsedInRegularObj = true;
+    demoteFunction("__main_argc_argv");
+  }
+}
+
+// After LTO, before the variants: a demoted `main` becomes an adapter to the
+// program's main, so a call to `main` by name (of any signature: the
+// variants are adapted to this one) reaches it, as on Linux.
+void SymbolTable::adaptDemotedMain() {
+  if (!mainDemoted)
+    return;
+  auto *main = dyn_cast_or_null<UndefinedFunction>(find("main"));
+  auto *entry = dyn_cast_or_null<DefinedFunction>(find("__main_argc_argv"));
+  if (main && main->signature && entry && entry->signature)
+    replaceWithEntryAdapter(main, entry);
+}
+
+// After the variants: a __main_argc_argv that nothing defines, or that was
+// demoted, becomes an adapter to the program's `main`, by main's actual
+// signature, as #8ZY adapts a call. It passes argc and argv, which are what
+// Linux passes first; a main that takes more (envp) is refused, since the
+// adapter has no value for it and a zero would run main with a NULL
+// environment where Linux passes the real one. (clang's thunk passes envp to
+// a C main: CodeGenModule::EmitMainVoidAlias.)
 void SymbolTable::resolveProgramMain() {
-  auto *entry = dyn_cast_or_null<FunctionSymbol>(find("__main_argc_argv"));
+  auto *entry = dyn_cast_or_null<UndefinedFunction>(find("__main_argc_argv"));
   auto *main = dyn_cast_or_null<DefinedFunction>(find("main"));
-  if (!entry || !main || !entry->signature || !main->signature)
+  if (!entry || !entry->signature || !main || !main->signature)
     return;
-  if (entry->isUndefined()) {
-    replaceWithEntryAdapter(entry, main);
-    return;
-  }
-  auto *defined = dyn_cast<DefinedFunction>(entry);
-  if (!defined || !defined->getFile() || !main->getFile() ||
-      defined->getFile() == main->getFile())
-    return;
-  if (!main->isWeak() && !defined->isWeak()) {
-    if (!ctx.arg.allowMultipleDefinition)
-      error("duplicate symbol: main\n>>> defined in " +
-            toString(defined->getFile()) + "\n>>> defined in " +
-            toString(main->getFile()));
+  if (main->signature->Params.size() > entry->signature->Params.size()) {
+    error(toString(*main) + " in " + toString(main->getFile()) +
+          " has signature " + toString(*main->signature) +
+          ": the start file passes it argc and argv only");
     return;
   }
-  if (!main->isWeak())
-    replaceWithEntryAdapter(entry, main);
-  else if (!defined->isWeak())
-    replaceWithEntryAdapter(main, defined);
-  // Two weak mains in different files: each name keeps its own.
+  replaceWithEntryAdapter(entry, main);
 }
 
 // Unlike replaceWithAdapter's, this adapter keeps the name it replaces, global
@@ -1213,9 +1328,9 @@ void SymbolTable::replaceWithEntryAdapter(FunctionSymbol *sym,
                                           FunctionSymbol *target) {
   const WasmSignature *sig = sym->signature;
   if (!canAdaptSignature(*sig, *target->signature)) {
-    error("main in " + toString(target->getFile()) + " has signature " +
-          toString(*target->signature) + ", which " + sym->getName() + " " +
-          toString(*sig) + " cannot call");
+    error(toString(*target) + " in " + toString(target->getFile()) +
+          " has signature " + toString(*target->signature) + ", which " +
+          sym->getName() + " " + toString(*sig) + " cannot call");
     return;
   }
   StringRef name = sym->getName();
@@ -1225,8 +1340,6 @@ void SymbolTable::replaceWithEntryAdapter(FunctionSymbol *sym,
   ctx.syntheticFunctions.emplace_back(func);
   replaceSymbol<DefinedFunction>(sym, name, 0, nullptr, func);
   sym->isUsedInRegularObj = true;
-  if (target->isShared())
-    target->isUsedInRegularObj = true;
   adapters.push_back({cast<DefinedFunction>(sym), target});
   adapterTargets[sym] = target;
 }
@@ -1299,27 +1412,28 @@ void SymbolTable::handleSymbolVariants() {
     // (firebox#B16 L10, the variant addSharedFunction registers).
     //
     // FIREBOX PATCH (firebox#J38): among local definitions of different
-    // signatures, a strong one prevails over a weak one, and two strong ones
-    // are a duplicate, as they are between definitions of one signature
-    // (shouldReplace) and as they are on ELF, where a symbol has no
-    // signature. Upstream took the first definition, weak or not, and every
-    // caller then reached it: a weak main(void) linked ahead of a strong
-    // `int main(int)` ran instead of it, and two strong definitions linked.
+    // signatures, the one that prevails is the one ELF would pick, where a
+    // symbol has no signature (prevailsOver): a strong one over a weak one,
+    // else the first linked; two strong ones are a duplicate, as they are
+    // between definitions of one signature (shouldReplace). Upstream took the
+    // first definition in variant order, weak or not, and every caller then
+    // reached it: a weak main(void) linked ahead of a strong `int main(int)`
+    // ran instead of it, and two strong definitions linked.
     FunctionSymbol *defined = nullptr;
     for (auto *symbol : variants) {
       auto *f = dyn_cast<DefinedFunction>(symbol);
       if (!f)
         continue;
-      if (!defined) {
-        defined = f;
-      } else if (defined->isWeak() && !f->isWeak()) {
-        defined = f;
-      } else if (!defined->isWeak() && !f->isWeak() &&
-                 !ctx.arg.allowMultipleDefinition) {
-        error("duplicate symbol: " + toString(*defined) +
-              "\n>>> defined in " + toString(defined->getFile()) +
-              "\n>>> defined in " + toString(f->getFile()));
+      if (defined && !defined->isWeak() && !f->isWeak() &&
+          !ctx.arg.allowMultipleDefinition) {
+        const Symbol *first = prevailsOver(f, defined) ? f : defined;
+        const Symbol *second = first == f ? defined : f;
+        errorOrWarn("duplicate symbol: " + toString(*f) + "\n>>> defined in " +
+                    toString(first->getFile()) + "\n>>> defined in " +
+                    toString(second->getFile()));
       }
+      if (!defined || prevailsOver(f, defined))
+        defined = f;
     }
     // The prevailing definition is the one the name finds.
     if (defined)

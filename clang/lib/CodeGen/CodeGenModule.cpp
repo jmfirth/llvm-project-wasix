@@ -7867,10 +7867,13 @@ void CodeGenModule::EmitMainVoidAlias() {
     // later setenv); `int main()`; and an int or void return. A void main
     // exits 0: C leaves its status unspecified, and on Linux it is whatever
     // the return register held. main(int, char **) itself is here under
-    // -ffreestanding, which does not mangle it. Any other main, such as
-    // `char main(void)`, `int main(int, ...)` or an `alias` main, gets no
-    // thunk: the family's linker gives it a __main_argc_argv, as it does a
-    // main no clang C front end compiled (lld/wasm resolveProgramMain).
+    // -ffreestanding, which does not mangle it. A variadic main, such as
+    // `int main(int argc, ...)`, gets the rest of argc, argv and envp as its
+    // variable arguments: the Linux ABIs leave them in the registers va_arg
+    // reads next. Any other main, such as `char main(void)` or an `alias`
+    // main, gets no thunk: the family's linker gives it a __main_argc_argv,
+    // as it does a main no clang C front end compiled (lld/wasm
+    // SymbolTable::resolveProgramMain).
     //
     // The thunk has main's linkage and visibility, so a weak main gives a
     // weak __main_argc_argv that a strong main elsewhere replaces. It calls
@@ -7880,7 +7883,7 @@ void CodeGenModule::EmitMainVoidAlias() {
     // Only the target attributes are copied: main's others, such as
     // `wasm-export-name`, belong to main alone.
     unsigned IntWidth = Context.getTargetInfo().getIntWidth();
-    bool Shape = F->arg_size() <= 3 && !F->isVarArg() &&
+    bool Shape = F->arg_size() <= 3 &&
                  (F->getReturnType()->isIntegerTy(IntWidth) ||
                   F->getReturnType()->isVoidTy());
     for (unsigned I = 0; Shape && I < F->arg_size(); ++I) {
@@ -7905,14 +7908,19 @@ void CodeGenModule::EmitMainVoidAlias() {
       auto *Body = llvm::GlobalAlias::create(
           llvm::GlobalValue::InternalLinkage, "__main_argc_argv.body", F);
       llvm::IRBuilder<> B(llvm::BasicBlock::Create(Ctx, "entry", Thunk));
+      // argc, argv and envp, as many as main takes, its variable arguments
+      // included.
+      unsigned NumArgs = F->isVarArg() ? 3 : F->arg_size();
       llvm::SmallVector<llvm::Value *, 3> Args;
-      if (F->arg_size() >= 1)
-        Args.push_back(B.CreateIntCast(Thunk->getArg(0),
-                                       F->getArg(0)->getType(),
-                                       /*isSigned=*/true));
-      if (F->arg_size() >= 2)
+      if (NumArgs >= 1)
+        Args.push_back(F->arg_size() >= 1
+                           ? B.CreateIntCast(Thunk->getArg(0),
+                                             F->getArg(0)->getType(),
+                                             /*isSigned=*/true)
+                           : Thunk->getArg(0));
+      if (NumArgs >= 2)
         Args.push_back(Thunk->getArg(1));
-      if (F->arg_size() == 3) {
+      if (NumArgs == 3) {
         // A declaration the program already made (`extern char **environ;`)
         // is reused, so the name is not uniqued away from libc's.
         llvm::Constant *Environ = getModule().getNamedValue("environ");

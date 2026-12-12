@@ -16,15 +16,17 @@
 // RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -target-cpu generic -target-feature +bulk-memory -DEXPORT %s | FileCheck %s --check-prefix=ATTRS
 // RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -DCHARRET %s | FileCheck %s --check-prefix=NONE
 // RUN: %clang_cc1 -triple wasm64-unknown-linux-muslfirebox -emit-llvm -o - -Wno-main-return-type -DLONGRET %s | FileCheck %s --check-prefix=NONE
-// RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -Wno-main -DVARIADIC %s | FileCheck %s --check-prefix=NONE
+// RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -Wno-main -DVARIADIC %s | FileCheck %s --check-prefix=VARIADIC
+// RUN: %clang_cc1 -triple wasm64-unknown-linux-muslfirebox -emit-llvm -o - -Wno-main -DVARIADIC %s | FileCheck %s --check-prefix=VARIADIC
 
 // firebox#J38: on Firebox Linux a main of up to three parameters (int argc,
 // char **argv, char **envp) returning int or void defines __main_argc_argv,
 // the one name the family's start file references, as Linux's crt1
 // references `main`. The hosted two-parameter form is mangled to it
 // (wasm-main_argc_argv.c), the three-parameter form passes environ
-// (wasm-main-envp-firebox.c, #68Y), and the rest get the thunk tested here.
-// So an archive member defining main is extracted exactly when the program
+// (wasm-main-envp-firebox.c, #68Y), and the rest get the thunk tested here;
+// a variadic main gets the rest of argc, argv and envp as its variable
+// arguments. So an archive member defining main is extracted exactly when the program
 // has none. Other main shapes get no thunk; the family's linker gives them a
 // __main_argc_argv (lld/test/wasm/main-entry-firebox.s). Other wasm targets
 // are unchanged.
@@ -94,6 +96,15 @@ int call(void) { return main(); }
 // HIDDEN: define hidden i32 @__main_argc_argv(i32 %0, ptr %1)
 
 // NONE-NOT: define {{.*}}@__main_argc_argv
+
+// A variadic main's variable arguments are what the Linux ABIs leave in the
+// registers va_arg reads next: argv, then envp.
+// VARIADIC: define {{.*}}i32 @main(i32 noundef %argc, ...)
+// VARIADIC: define i32 @__main_argc_argv(i32 %0, ptr %1)
+// VARIADIC-NEXT: entry:
+// VARIADIC-NEXT: %envp = load ptr, ptr @environ
+// VARIADIC-NEXT: %2 = call i32 (i32, ...) @__main_argc_argv.body(i32 %0, ptr %1, ptr %envp)
+// VARIADIC-NEXT: ret i32 %2
 
 // -ffreestanding does not mangle main(int, char **), so it gets the thunk.
 // FREE: define i32 @main(i32 noundef %argc, ptr noundef %argv)

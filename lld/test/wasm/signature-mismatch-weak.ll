@@ -13,6 +13,11 @@ entry:
   ret void
 }
 
+; FIREBOX PATCH (firebox#J38): weak.o's weak definition of the () -> i32
+; variant resolves the reference to it in %t.o, as a definition of one
+; signature resolves a reference of that signature; upstream left it
+; undefined because the strong () -> i64 definition was the primary symbol.
+; The call reaches the strong definition either way (signature-variant-strength.s).
 ; CHECK: warning: function signature mismatch: weakFn
-; CHECK-NEXT: >>> defined as () -> i32 in {{.*}}signature-mismatch-weak.ll.tmp.o
+; CHECK-NEXT: >>> defined as () -> i32 in {{.*}}signature-mismatch-weak.ll.tmp.weak.o
 ; CHECK-NEXT: >>> defined as () -> i64 in {{.*}}signature-mismatch-weak.ll.tmp.strong.o

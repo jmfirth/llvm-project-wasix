@@ -71,6 +71,12 @@ public:
   // or between --start-lib and --end-lib.
   bool lazy = false;
 
+  // FIREBOX PATCH (firebox#J38): the order in which the file joined the link
+  // (an archive member's when it was extracted), the order ELF resolves
+  // symbols in: of two weak definitions the first prevails. Set by
+  // SymbolTable::addFile, and for LTO's outputs.
+  uint32_t linkOrder = UINT32_MAX;
+
 protected:
   InputFile(Kind k, MemoryBufferRef m)
       : mb(m), fileKind(k), live(!ctx.arg.gcSections) {}

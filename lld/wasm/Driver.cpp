@@ -2616,6 +2616,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   readConfigs(args);
   setConfigs();
+  // FIREBOX PATCH (firebox#J38): see Config::programMain.
+  ctx.arg.programMain =
+      (ctx.arg.gnuDialect || args.hasArg(OPT_firebox_linux_main)) &&
+      !ctx.arg.relocatable && !ctx.arg.shared;
 
   // The behavior of -v or --version is a bit strange, but this is
   // needed for compatibility with GNU linkers.
@@ -2700,9 +2704,14 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
             ctx.arg.entry);
   }
 
-  // FIREBOX PATCH (firebox#J38): see SymbolTable::extractProgramMain.
-  if (ctx.arg.gnuDialect && !ctx.arg.relocatable && !ctx.arg.shared)
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::extractProgramMain and
+  // reconcileProgramMain. Before LTO, which must see which definitions of
+  // `main` and __main_argc_argv prevail.
+  bool programMain = ctx.arg.programMain;
+  if (programMain) {
     symtab->extractProgramMain();
+    symtab->reconcileProgramMain();
+  }
 
   // If the user code defines a `__wasm_call_dtors` function, remember it so
   // that we can call it from the command export wrappers. Unlike
@@ -2790,6 +2799,11 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   createOptionalSymbols();
 
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::adaptDemotedMain. Before
+  // the variants, which are adapted to it.
+  if (programMain)
+    symtab->adaptDemotedMain();
+
   // Resolve any variant symbols that were created due to signature
   // mismatchs.
   symtab->handleSymbolVariants();
@@ -2799,7 +2813,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // FIREBOX PATCH (firebox#J38): see SymbolTable::resolveProgramMain. After
   // the variants, so `main` is its prevailing definition; before the exports,
   // so a synthesized __main_argc_argv is exported as a compiled one is.
-  if (ctx.arg.gnuDialect && !ctx.arg.relocatable && !ctx.arg.shared) {
+  if (programMain) {
     symtab->resolveProgramMain();
     if (errorCount())
       return;

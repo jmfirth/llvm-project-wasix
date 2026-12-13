@@ -993,13 +993,27 @@ void SymbolTable::addLazy(StringRef name, InputFile *file) {
   }
 
   // FIREBOX PATCH (firebox#J38): the start file's reference to
-  // __main_argc_argv stands for Linux crt1's reference to `main`, which a
-  // program that defines `main` satisfies (see extractProgramMain). So an
+  // __main_argc_argv stands for Linux crt1's reference to `main` (see
+  // extractProgramMain). A program that defines `main` satisfies it, so an
   // archive's main is not extracted for it then, as on Linux; the program's
-  // own main gets a __main_argc_argv (resolveProgramMain).
-  if (ctx.arg.programMain && name == "__main_argc_argv")
-    if (Symbol *main = find("main"); main && main->isDefined())
-      return;
+  // own main gets a __main_argc_argv (resolveProgramMain). An archive read
+  // earlier that defines `main` satisfies it before this one: on Linux the
+  // first archive with a member defining main is the one extracted, so its
+  // member is extracted instead.
+  if (name == "__main_argc_argv" && isProgramMainLink()) {
+    if (Symbol *main = find("main")) {
+      if (main->isDefined())
+        return;
+      if (auto *lazy = dyn_cast<LazySymbol>(main)) {
+        const InputFile *oldFile = s->getFile();
+        lazy->extract();
+        if (!ctx.arg.whyExtract.empty())
+          ctx.whyExtractRecords.emplace_back(toString(oldFile), main->getFile(),
+                                             *main);
+        return;
+      }
+    }
+  }
 
   LLVM_DEBUG(dbgs() << "replacing existing undefined\n");
   const InputFile *oldFile = s->getFile();
@@ -1247,6 +1261,24 @@ void SymbolTable::demoteFunction(StringRef name) {
 // does not prevail and is dropped, and the definition the adapter will call
 // is kept. (After LTO the two definitions could sit in one LTO object.)
 
+// Whether this is such a link: the family's start file is an input (it
+// defines the mark __fbx_linux_crt1, wasix-libc crt1-command.c), or the
+// linker runs as the family's dialect (<arch>-unknown-linux-muslfirebox-ld,
+// or ld on a wasm host), and the output is a program, not -shared or -r. The
+// mark keys it on what makes the link a family program, so every way of
+// linking one (cc, rustc, wasm-ld by any name, in the guest or on the host)
+// gets it with nothing on the command line. The start file precedes the
+// program's inputs, so the mark is defined before any archive is read
+// (addLazy). Other wasm targets are unchanged.
+bool SymbolTable::isProgramMainLink() {
+  if (ctx.arg.relocatable || ctx.arg.shared)
+    return false;
+  if (ctx.arg.gnuDialect)
+    return true;
+  Symbol *mark = find("__fbx_linux_crt1");
+  return mark && mark->isDefined();
+}
+
 // An archive member that defines only `main` is extracted when the program
 // defines no main of either name, as crt1's reference to `main` extracts it.
 void SymbolTable::extractProgramMain() {
@@ -1282,23 +1314,50 @@ void SymbolTable::reconcileProgramMain() {
   if (prevailsOver(entry, main)) {
     entry->isUsedInRegularObj = true;
     demoteFunction("main");
-    mainDemoted = true;
   } else {
     main->isUsedInRegularObj = true;
     demoteFunction("__main_argc_argv");
   }
 }
 
-// After LTO, before the variants: a demoted `main` becomes an adapter to the
-// program's main, so a call to `main` by name (of any signature: the
-// variants are adapted to this one) reaches it, as on Linux.
-void SymbolTable::adaptDemotedMain() {
-  if (!mainDemoted)
-    return;
+// After LTO, before the variants: a `main` that is referenced but defined
+// nowhere, because it was demoted or because the program's main is a C
+// main(int, char **), which defines only __main_argc_argv, becomes an adapter
+// to __main_argc_argv. So a call to `main` by name, or &main, reaches the
+// program's main, as on Linux. Each reference of another signature gets its
+// own adapter to __main_argc_argv, not one to `main`'s: through `main`'s,
+// main(7) from one file would lose its argument when another file's
+// reference (a demoted weak main(void)) gave `main` no parameters. A
+// reference that no object made (a bitcode main LTO dropped, kept by
+// --export=main) has no signature; it takes the entry's.
+void SymbolTable::adaptProgramMain() {
   auto *main = dyn_cast_or_null<UndefinedFunction>(find("main"));
   auto *entry = dyn_cast_or_null<DefinedFunction>(find("__main_argc_argv"));
-  if (main && main->signature && entry && entry->signature)
-    replaceWithEntryAdapter(main, entry);
+  if (!main || !entry || !entry->signature || prevailingFunction("main"))
+    return;
+  auto it = symVariants.find(CachedHashStringRef("main"));
+  if (it != symVariants.end()) {
+    // A shared library's main is the one the name binds to.
+    for (Symbol *sym : it->second)
+      if (!isa<UndefinedFunction>(sym))
+        return;
+    for (Symbol *sym : it->second) {
+      auto *f = cast<UndefinedFunction>(sym);
+      if (f == main)
+        continue;
+      if (canAdaptSignature(*f->signature, *entry->signature))
+        replaceWithAdapter(
+            f, entry, saver().save("signature_adapter:" + toString(*f)));
+      else
+        replaceWithUnreachable(
+            f, *f->signature,
+            saver().save("signature_mismatch:" + toString(*f)));
+    }
+    symVariants.erase(it);
+  }
+  if (!main->signature)
+    main->signature = entry->signature;
+  replaceWithEntryAdapter(main, entry);
 }
 
 // After the variants: a __main_argc_argv that nothing defines, or that was

@@ -18,6 +18,8 @@
 // RUN: %clang_cc1 -triple wasm64-unknown-linux-muslfirebox -emit-llvm -o - -Wno-main-return-type -DLONGRET %s | FileCheck %s --check-prefix=NONE
 // RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -Wno-main -DVARIADIC %s | FileCheck %s --check-prefix=VARIADIC
 // RUN: %clang_cc1 -triple wasm64-unknown-linux-muslfirebox -emit-llvm -o - -Wno-main -DVARIADIC %s | FileCheck %s --check-prefix=VARIADIC
+// RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -Wno-main -DVARIADIC2 %s | FileCheck %s --check-prefix=VARIADIC2
+// RUN: %clang_cc1 -triple wasm32-unknown-wasi -emit-llvm -o - -Wno-main -DVARIADIC2 %s | FileCheck %s --check-prefix=VARIADIC2-WASI
 
 // firebox#J38: on Firebox Linux a main of up to three parameters (int argc,
 // char **argv, char **envp) returning int or void defines __main_argc_argv,
@@ -52,6 +54,8 @@ __attribute__((export_name("entry"))) int main(void) { return 7; }
 char main(void) { return 7; }
 #elif defined(LONGRET)
 long main(void) { return 7; }
+#elif defined(VARIADIC2)
+int main(int argc, char **argv, ...) { return argc; }
 #elif defined(VARIADIC)
 int main(int argc, ...) { return argc; }
 #elif defined(DECL)
@@ -105,6 +109,16 @@ int call(void) { return main(); }
 // VARIADIC-NEXT: %envp = load ptr, ptr @environ
 // VARIADIC-NEXT: %2 = call i32 (i32, ...) @__main_argc_argv.body(i32 %0, ptr %1, ptr %envp)
 // VARIADIC-NEXT: ret i32 %2
+
+// main(int, char **, ...) keeps its name, so it gets the thunk, which passes
+// envp as its variable argument; under __main_argc_argv the start file would
+// call it with no variable arguments. Other targets still mangle it.
+// VARIADIC2: define i32 @main(i32 noundef %argc, ptr noundef %argv, ...)
+// VARIADIC2: define i32 @__main_argc_argv(i32 %0, ptr %1)
+// VARIADIC2-NEXT: entry:
+// VARIADIC2-NEXT: %envp = load ptr, ptr @environ
+// VARIADIC2-NEXT: %2 = call i32 (i32, ptr, ...) @__main_argc_argv.body(i32 %0, ptr %1, ptr %envp)
+// VARIADIC2-WASI: define {{.*}}i32 @__main_argc_argv(i32 noundef %argc, ptr noundef %argv, ...)
 
 // -ffreestanding does not mangle main(int, char **), so it gets the thunk.
 // FREE: define i32 @main(i32 noundef %argc, ptr noundef %argv)

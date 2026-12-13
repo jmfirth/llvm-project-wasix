@@ -6,8 +6,9 @@
 # ELF would pick for `main` is the program's main (a strong one over a weak
 # one, else the first linked), the other name becomes an adapter to it, and
 # two strong ones are a duplicate main, as on Linux. This is decided before
-# LTO, which then drops the losing bitcode definitions. Outside the family's
-# dialect nothing changes.
+# LTO, which then drops the losing bitcode definitions. A family program link
+# is one whose start file defines the mark __fbx_linux_crt1 (start.s here),
+# or one made by the family's dialect name; elsewhere nothing changes.
 #
 # UNSUPPORTED: system-windows
 
@@ -17,12 +18,14 @@
 # RUN: cp %t/transform.sh %t/bin/fbx-transform && chmod +x %t/bin/fbx-transform
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/start.s -o %t/start.o
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/foreign.s -o %t/foreign.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/plainstart.s -o %t/plainstart.o
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/weakthunk.s -o %t/weakthunk.o
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/weakforeign.s -o %t/weakforeign.o
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/one.s -o %t/one.o
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/argv.s -o %t/argv.o
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/charmain.s -o %t/charmain.o
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/caller.s -o %t/caller.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/weakvoid.s -o %t/weakvoid.o
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/archmain.s -o %t/archmain.o
 # RUN: rm -f %t/libmain.a %t/libargv.a
 # RUN: llvm-ar rc %t/libmain.a %t/archmain.o
@@ -125,23 +128,72 @@
 # RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/libmain.a -o %t/ar.wasm
 # RUN: obj2yaml %t/ar.wasm | FileCheck %s --check-prefix=FORWARD
 
-## The clang driver's links run `wasm-ld` and pass --firebox-linux-main,
-## which the dialect implies. Without either, and in -shared and -r links,
-## __main_argc_argv is not synthesized.
-# RUN: wasm-ld --firebox-linux-main %t/start.o %t/foreign.o -o %t/flag.wasm
-# RUN: obj2yaml %t/flag.wasm | FileCheck %s --check-prefix=FORWARD
-# RUN: wasm-ld --firebox-linux-main %t/start.o %t/weakthunk.bc %t/charmain.bc -o %t/flaglto.wasm
-# RUN: obj2yaml %t/flaglto.wasm | FileCheck %s --check-prefix=LTO
-# RUN: not wasm-ld %t/start.o %t/foreign.o -o %t/plain.wasm 2>&1 | FileCheck %s --check-prefix=PLAIN
-# RUN: wasm-ld --firebox-linux-main -r %t/start.o %t/foreign.o -o %t/r.o
+## The start file's mark makes a link a family program's under any linker
+## name (the clang driver runs `wasm-ld`). Without the mark or the dialect
+## name, and in -r links, __main_argc_argv is not synthesized.
+# RUN: wasm-ld %t/start.o %t/foreign.o -o %t/mark.wasm
+# RUN: obj2yaml %t/mark.wasm | FileCheck %s --check-prefix=FORWARD
+# RUN: wasm-ld %t/start.o %t/weakthunk.bc %t/charmain.bc -o %t/marklto.wasm
+# RUN: obj2yaml %t/marklto.wasm | FileCheck %s --check-prefix=LTO
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/plainstart.o %t/foreign.o -o %t/dialect.wasm
+# RUN: obj2yaml %t/dialect.wasm | FileCheck %s --check-prefix=FORWARD
+# RUN: not wasm-ld %t/plainstart.o %t/foreign.o -o %t/plain.wasm 2>&1 | FileCheck %s --check-prefix=PLAIN
+# RUN: wasm-ld -r %t/start.o %t/foreign.o -o %t/r.o
 # RUN: obj2yaml %t/r.o | FileCheck %s --check-prefix=NOSYNTH
 # PLAIN: undefined symbol: main
 # NOSYNTH-NOT: main_adapter
+
+## A call to `main` by name where the program's main defines only
+## __main_argc_argv (a C main(int, char **)): it reaches that main, as on
+## Linux, where it linked "undefined symbol: main".
+# RUN: wasm-ld %t/start.o %t/argv.o %t/caller.o --export=call_main -o %t/argvcall.wasm
+# RUN: obj2yaml %t/argvcall.wasm | FileCheck %s --check-prefix=BYNAME
+
+## The same call beside a weak main(void) that the strong main replaces: the
+## call reaches the program's main with its argument (argc 7), through an
+## adapter of its own signature to __main_argc_argv, not through `main`'s,
+## which takes no arguments.
+# RUN: wasm-ld %t/start.o %t/weakvoid.o %t/argv.o %t/caller.o --export=call_main -o %t/argvweak.wasm
+# RUN: obj2yaml %t/argvweak.wasm | FileCheck %s --check-prefix=DIRECT
+# DIRECT: Body: 2000410010{{[0-9A-F][0-9A-F]}}0B
+# DIRECT: Name: 'signature_adapter:main'
+
+## --export=main where LTO dropped the losing weak bitcode main: `main` is
+## an adapter to the program's main, of __main_argc_argv's signature.
+# RUN: wasm-ld %t/start.o %t/weakthunk.bc %t/argv.o --export=main -o %t/ltoexp.wasm
+# RUN: obj2yaml %t/ltoexp.wasm | FileCheck %s --check-prefix=BYNAME
+# RUN: obj2yaml %t/ltoexp.wasm | FileCheck %s --check-prefix=EXPMAIN
+# EXPMAIN: Name: main
+# EXPMAIN-NEXT: Kind: FUNCTION
+
+## Two archives that define main, the first only as `main`: the first is
+## the one extracted, as on Linux (crt1's reference to `main` reaches it
+## first), and __main_argc_argv calls it.
+# RUN: rm -f %t/libcharmain.a && llvm-ar rc %t/libcharmain.a %t/charmain.o
+# RUN: wasm-ld %t/start.o %t/libcharmain.a %t/libargv.a -o %t/arar.wasm
+# RUN: obj2yaml %t/arar.wasm | FileCheck %s --check-prefix=DROP
 
 #--- transform.sh
 #!/bin/sh
 exit 0
 #--- start.s
+.functype __main_argc_argv (i32, i32) -> (i32)
+.globl _start
+_start:
+  .functype _start () -> ()
+  i32.const 0
+  i32.const 0
+  call __main_argc_argv
+  drop
+  end_function
+## The family start file's mark (wasix-libc crt1-command.c).
+.globl __fbx_linux_crt1
+.hidden __fbx_linux_crt1
+.section .rodata.__fbx_linux_crt1,"",@
+__fbx_linux_crt1:
+  .int8 1
+  .size __fbx_linux_crt1, 1
+#--- plainstart.s
 .functype __main_argc_argv (i32, i32) -> (i32)
 .globl _start
 _start:
@@ -167,6 +219,17 @@ main:
 .weak main
 main:
   .functype main (i32, i32) -> (i32)
+  i32.const 98
+  end_function
+.weak __main_argc_argv
+__main_argc_argv:
+  .functype __main_argc_argv (i32, i32) -> (i32)
+  i32.const 99
+  end_function
+#--- weakvoid.s
+.weak main
+main:
+  .functype main () -> (i32)
   i32.const 98
   end_function
 .weak __main_argc_argv

@@ -2616,10 +2616,6 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   readConfigs(args);
   setConfigs();
-  // FIREBOX PATCH (firebox#J38): see Config::programMain.
-  ctx.arg.programMain =
-      (ctx.arg.gnuDialect || args.hasArg(OPT_firebox_linux_main)) &&
-      !ctx.arg.relocatable && !ctx.arg.shared;
 
   // The behavior of -v or --version is a bit strange, but this is
   // needed for compatibility with GNU linkers.
@@ -2684,6 +2680,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     symtab->addFile(f);
   if (errorCount())
     return;
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::isProgramMainLink.
+  ctx.arg.programMain = symtab->isProgramMainLink();
 
   // Handle the `--undefined <sym>` options.
   for (auto *arg : args.filtered(OPT_undefined))
@@ -2799,10 +2797,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   createOptionalSymbols();
 
-  // FIREBOX PATCH (firebox#J38): see SymbolTable::adaptDemotedMain. Before
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::adaptProgramMain. Before
   // the variants, which are adapted to it.
   if (programMain)
-    symtab->adaptDemotedMain();
+    symtab->adaptProgramMain();
 
   // Resolve any variant symbols that were created due to signature
   // mismatchs.

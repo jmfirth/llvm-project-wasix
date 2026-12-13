@@ -239,7 +239,15 @@ bool FixFunctionBitcasts::runOnModule(Module &M) {
     // "int main(int argc, char *argv[])", create an artificial call with it
     // bitcasted to that type so that we generate a wrapper for it, so that
     // the C runtime can call it.
-    if (F.getName() == "main") {
+    //
+    // FIREBOX PATCH (firebox#J38): not on Firebox Linux. There clang gives
+    // every C main a __main_argc_argv, the name the start file calls, and
+    // wasm-ld resolves `main` itself as Linux resolves it, adapting callers
+    // of another signature. The rename made `main` two names: a call or
+    // &main through an `int main(void)` prototype referenced
+    // __original_main, which bound to a weak main(void) that `main` had
+    // replaced, or to nothing ("undefined symbol: __original_main").
+    if (F.getName() == "main" && !M.getTargetTriple().isFireboxLinux()) {
       Main = &F;
       LLVMContext &C = M.getContext();
       Type *MainArgTys[] = {Type::getInt32Ty(C), PointerType::get(C, 0)};

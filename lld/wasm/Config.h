@@ -150,10 +150,9 @@ struct Config {
   // GNU-compatible linker (<arch>-unknown-linux-muslfirebox-ld, or ld/ld.lld
   // on a wasm host).
   bool gnuDialect = false;
-  // FIREBOX PATCH (firebox#J38): a Firebox Linux program link (the dialect,
-  // or --firebox-linux-main from the clang driver), not -shared or -r: `main`
-  // and the start file's __main_argc_argv are resolved as Linux resolves
-  // `main` (SymbolTable::reconcileProgramMain).
+  // FIREBOX PATCH (firebox#J38): a Firebox Linux program link, not -shared
+  // or -r: `main` and the start file's __main_argc_argv are resolved as Linux
+  // resolves `main` (SymbolTable::isProgramMainLink, reconcileProgramMain).
   bool programMain = false;
 };
 

@@ -130,11 +130,12 @@ public:
 
   // FIREBOX PATCH (firebox#J38): the program's main, under the start file's
   // name and Linux's (see the definitions). extractProgramMain and
-  // reconcileProgramMain run before LTO, adaptDemotedMain after it and before
+  // reconcileProgramMain run before LTO, adaptProgramMain after it and before
   // handleSymbolVariants, and resolveProgramMain after that.
+  bool isProgramMainLink();
   void extractProgramMain();
   void reconcileProgramMain();
-  void adaptDemotedMain();
+  void adaptProgramMain();
   void resolveProgramMain();
 
 private:
@@ -169,7 +170,6 @@ private:
   // FIREBOX PATCH (firebox#J38): see InputFile::linkOrder and
   // reconcileProgramMain.
   uint32_t nextLinkOrder = 0;
-  bool mainDemoted = false;
 
   // FIREBOX PATCH (firebox#8ZY): see SignatureAdapter.
   llvm::SmallVector<SignatureAdapter, 0> adapters;

@@ -86,9 +86,15 @@ static CCMangling getCallingConvMangling(const ASTContext &Context,
 
   // On wasm, the argc/argv form of "main" is renamed so that the startup code
   // can call it with the correct function signature.
+  // FIREBOX PATCH (firebox#J38): not a variadic `main(int, char **, ...)` on
+  // Firebox Linux. Under this name the start file calls it with argc and argv
+  // only, and the variable arguments (envp, where Linux leaves it) would be a
+  // null va_list. Keeping the name `main`, it gets the thunk that passes envp
+  // as a variable argument (CodeGenModule::EmitMainVoidAlias).
   if (Triple.isWasm())
     if (const FunctionDecl *FD = dyn_cast<FunctionDecl>(ND))
-      if (FD->isMain() && FD->getNumParams() == 2)
+      if (FD->isMain() && FD->getNumParams() == 2 &&
+          !(Triple.isFireboxLinux() && FD->isVariadic()))
         return CCM_WasmMainArgcArgv;
 
   if (!TI.shouldUseMicrosoftCCforMangling())

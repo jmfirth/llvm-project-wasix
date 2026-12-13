@@ -312,6 +312,19 @@ static bool shouldReplace(const Symbol *existing, InputFile *newFile,
     return true;
   }
 
+  // FIREBOX PATCH (firebox#J38): the program's main, by either of its names,
+  // is the executable's own over a shared library's, a weak one too, as ELF
+  // binds a name to the executable's definition. (Other names keep the
+  // upstream rule here, under which a library read first keeps a weak
+  // name.)
+  if (existing->isShared() &&
+      (existing->getName() == "main" ||
+       existing->getName() == "__main_argc_argv") &&
+      symtab->isProgramMainLink()) {
+    LLVM_DEBUG(dbgs() << "replacing a shared library's main\n");
+    return true;
+  }
+
   // Now we have two defined symbols. If the new one is weak, we can ignore it.
   if ((newFlags & WASM_SYMBOL_BINDING_MASK) == WASM_SYMBOL_BINDING_WEAK) {
     LLVM_DEBUG(dbgs() << "existing symbol takes precedence\n");
@@ -1299,35 +1312,39 @@ void SymbolTable::extractProgramMain() {
     cast<LazySymbol>(main)->extract();
 }
 
-// The functions `fn` calls directly, each with whether the call names it
-// through a symbol local to the file.
-static SmallVector<std::pair<InputFunction *, bool>, 4>
-directCallees(ObjFile *obj, InputFunction *fn) {
-  SmallVector<std::pair<InputFunction *, bool>, 4> callees;
+// The symbols through which `fn` calls a function directly.
+static SmallVector<DefinedFunction *, 4> directCallees(ObjFile *obj,
+                                                       InputFunction *fn) {
+  SmallVector<DefinedFunction *, 4> callees;
   for (const WasmRelocation &rel : fn->getRelocations())
     if (rel.Type == R_WASM_FUNCTION_INDEX_LEB)
       if (auto *f = dyn_cast<DefinedFunction>(obj->getSymbol(rel)))
         if (f->function)
-          callees.push_back({f->function, f->isLocal()});
+          callees.push_back(f);
   return callees;
 }
 
-// Whether `entry` is the thunk clang emits beside `main` in main's own TU,
-// which calls that TU's main through a local alias (__main_argc_argv.body):
-// then the two are one main. One file is one TU unless it is the output of a
-// -r partial link, which can hold one TU's __main_argc_argv and another's
-// `main`, so a compiled object is asked whether the thunk is, or calls,
-// main's own function, or calls through a local symbol the function main
-// itself calls. That last is the shape clang gave a main(void) before
-// firebox#J38 round 4, still found in objects and archives it built:
-// WebAssemblyFixFunctionBitcasts renamed the body __original_main and made
-// `main` a wrapper calling it, which the thunk's local alias calls too. A
-// local symbol is only ever its own TU's. Anything else takes the two-file
-// path, where two strong mains are a duplicate: a thunk that does not call
-// its main is not told apart from a C main(int, char **) of another TU, and
-// the failure is the loud one. A bitcode file is one module.
+// Whether `entry` is the thunk clang emits beside `main` in main's own TU
+// (CodeGenModule::EmitMainVoidAlias): then the two are one main. The thunk has
+// main's binding and visibility, and calls main through a symbol local to the
+// TU, __main_argc_argv.body, in a call that is never inlined. One file is one
+// TU unless it is the output of a -r partial link (or, for bitcode, of
+// llvm-link), which can hold one TU's __main_argc_argv and another's `main`,
+// so a compiled object is asked for that call: a local symbol is only ever its
+// own TU's, so a call through one to main's function proves the two are one
+// TU's. clang before firebox#J38 round 4 gave a main(void) another shape,
+// still found in objects and archives it built: WebAssemblyFixFunctionBitcasts
+// renamed the body __original_main and made `main` a wrapper calling it, and
+// the thunk's local alias names __original_main's function; that shape is
+// accepted by those names only. Anything else takes the two-file path, where
+// two strong mains are a duplicate, so a thunk that does not call its main is
+// not told apart from a C main(int, char **) of another TU and the failure is
+// the loud one. A bitcode module cannot be asked before LTO; its call is
+// checked in the LTO output (checkProgramMainThunk).
 static bool isOwnThunk(DefinedFunction *entry, DefinedFunction *main) {
-  if (entry->getFile() != main->getFile())
+  if (entry->getFile() != main->getFile() ||
+      entry->isWeak() != main->isWeak() ||
+      entry->isHidden() != main->isHidden())
     return false;
   auto *obj = dyn_cast<ObjFile>(entry->getFile());
   if (!obj)
@@ -1336,14 +1353,15 @@ static bool isOwnThunk(DefinedFunction *entry, DefinedFunction *main) {
     return false;
   if (entry->function == main->function)
     return true;
-  auto mainCallees = directCallees(obj, main->function);
-  for (auto [callee, local] : directCallees(obj, entry->function)) {
-    if (callee == main->function)
+  for (DefinedFunction *callee : directCallees(obj, entry->function)) {
+    if (!callee->isLocal())
+      continue;
+    if (callee->function == main->function)
       return true;
-    if (local)
-      for (auto [mainCallee, unused] : mainCallees)
-        if (mainCallee == callee)
-          return true;
+    for (DefinedFunction *mainCallee : directCallees(obj, main->function))
+      if (mainCallee->getName() == "__original_main" &&
+          mainCallee->function == callee->function)
+        return true;
   }
   return false;
 }
@@ -1370,8 +1388,14 @@ void SymbolTable::reconcileProgramMain() {
     main->isUsedInRegularObj = true;
     return;
   }
-  if (isOwnThunk(entry, main))
+  if (isOwnThunk(entry, main)) {
+    // LTO keeps `main` for the check (checkProgramMainThunk).
+    if (isa<BitcodeFile>(entry->getFile())) {
+      main->isUsedInRegularObj = true;
+      checkThunkAfterLTO = true;
+    }
     return;
+  }
   if (!entry->isWeak() && !main->isWeak() &&
       !ctx.arg.allowMultipleDefinition) {
     const Symbol *first = prevailsOver(entry, main) ? entry : main;
@@ -1400,54 +1424,131 @@ void SymbolTable::reconcileProgramMain() {
 void SymbolTable::redemoteProgramMain() {
   if (!demotedMain.empty())
     demoteFunction(demotedMain);
+  if (checkThunkAfterLTO)
+    checkProgramMainThunk();
 }
 
-// After -wrap: with --wrap=main the start file's reference to the program's
-// main, __main_argc_argv, is a reference to `main` as crt1's is on Linux, so
-// it calls __wrap_main, through an adapter of the start file's signature.
-// __real_main is `main`, which is the program's main or an adapter to it
-// (adaptProgramMain), whatever main's shape. The definitions of
-// __main_argc_argv keep their name.
-void SymbolTable::wrapProgramMain(Symbol *wrapSym) {
+// After LTO: a bitcode file whose __main_argc_argv and `main` were taken for
+// one TU's thunk and main (isOwnThunk) is asked for the thunk's call in the
+// LTO output, where the thunk still calls main's function (the call is never
+// inlined) but may name it by `main`, the alias having been resolved. Two
+// mains that llvm-link put in one module fail here instead, as a duplicate.
+// reconcileProgramMain kept `main` through LTO for this.
+void SymbolTable::checkProgramMainThunk() {
   auto *entry = dyn_cast_or_null<DefinedFunction>(find("__main_argc_argv"));
-  if (!entry || !entry->signature)
+  auto *main = dyn_cast_or_null<DefinedFunction>(find("main"));
+  if (!entry || !main || ctx.arg.allowMultipleDefinition)
     return;
-  // On Linux crt1's reference to main is then undefined.
-  auto *wrap = dyn_cast_or_null<DefinedFunction>(wrapSym);
-  if (!wrap || !wrap->signature) {
-    error("undefined symbol: " + toString(*wrapSym) +
-          " (the program's main, under --wrap=main)");
-    return;
+  auto *obj = dyn_cast_or_null<ObjFile>(entry->getFile());
+  if (obj && entry->getFile() == main->getFile() && entry->function &&
+      main->function) {
+    if (entry->function == main->function)
+      return;
+    for (DefinedFunction *callee : directCallees(obj, entry->function))
+      if (callee->function == main->function)
+        return;
   }
-  if (!canAdaptSignature(*entry->signature, *wrap->signature)) {
-    error(toString(*wrap) + " in " + toString(wrap->getFile()) +
-          " has signature " + toString(*wrap->signature) +
-          ", which the start file cannot call as main");
-    return;
-  }
-  auto *sym = reinterpret_cast<Symbol *>(make<SymbolUnion>());
-  sym->canInline = true;
-  sym->traced = false;
-  sym->forceExport = false;
-  StringRef debugName = saver().save("main_adapter:__wrap_main");
-  auto *func = make<SyntheticFunction>(*entry->signature, entry->getName(),
-                                       debugName);
-  func->setBody(unreachableFn); // until the Writer writes the call
-  ctx.syntheticFunctions.emplace_back(func);
-  replaceSymbol<DefinedFunction>(sym, debugName, WASM_SYMBOL_BINDING_LOCAL,
-                                 nullptr, func);
-  sym->isUsedInRegularObj = true;
-  adapters.push_back({cast<DefinedFunction>(sym), wrap});
-  adapterTargets[sym] = wrap;
+  errorOrWarn("duplicate symbol: main\n>>> defined in " +
+              toString(entry->getFile()) + "\n>>> defined in " +
+              toString(main->getFile()));
+}
+
+// After -wrap: with --wrap=main every reference to the program's main is a
+// reference to `main`, as on Linux: by that name, and by __main_argc_argv,
+// the name the start file's reference to main has here (and a C
+// main(int, char **)'s, whoever calls it). Those reach __wrap_main.
+// References to __real_main reach the program's main: __main_argc_argv, as
+// the start file would have called it, whatever main's shape (a definition of
+// it, an adapter to the program's `main` (resolveProgramMain), or a shared
+// library's), so it gets argc and argv. Each reference is bound by its own
+// signature: where it differs from its target's, it calls the target through
+// an adapter of its own signature, as #8ZY adapts a call, so the module stays
+// valid and a reference declaring argc and argv passes them. A program with
+// no main still links when nothing calls __real_main, as on Linux. The
+// definitions of the names keep them.
+//
+// A -r link (a Firebox Linux one) keeps ELF -r's renaming only: references
+// to `main` are references to __wrap_main and those to __real_main are
+// references to `main`, which takes the signature of the first of them, as
+// --wrap made it with none. Its output is linked again, where `main` is
+// resolved.
+void SymbolTable::wrapProgramMain(Symbol *wrapSym) {
+  bool relocatable = ctx.arg.relocatable;
+  auto *program = dyn_cast_or_null<FunctionSymbol>(find("__main_argc_argv"));
+  if (program && (!program->isDefined() || relocatable))
+    program = nullptr;
+  auto *wrap = dyn_cast_or_null<FunctionSymbol>(wrapSym);
+  struct Made {
+    FunctionSymbol *target;
+    const WasmSignature *sig;
+    Symbol *adapter;
+  };
+  SmallVector<Made, 4> made;
+  auto bind = [&](FunctionSymbol *target, const WasmSignature &sig,
+                  StringRef name) -> Symbol * {
+    if (target->signature && *target->signature == sig)
+      return target;
+    for (const Made &m : made)
+      if (m.target == target && *m.sig == sig)
+        return m.adapter;
+    if (!target->signature || !canAdaptSignature(sig, *target->signature)) {
+      error(toString(*target) + " in " + toString(target->getFile()) +
+            " cannot be called as " + name + " " + toString(sig));
+      return target;
+    }
+    auto *sym = reinterpret_cast<Symbol *>(make<SymbolUnion>());
+    sym->canInline = true;
+    sym->traced = false;
+    sym->forceExport = false;
+    StringRef debugName = saver().save("main_adapter:" + name);
+    auto *func = make<SyntheticFunction>(sig, name, debugName);
+    func->setBody(unreachableFn); // until the Writer writes the call
+    ctx.syntheticFunctions.emplace_back(func);
+    replaceSymbol<DefinedFunction>(sym, debugName, WASM_SYMBOL_BINDING_LOCAL,
+                                   nullptr, func);
+    sym->isUsedInRegularObj = true;
+    // A shared definition is called through its import.
+    if (target->isShared())
+      target->isUsedInRegularObj = true;
+    adapters.push_back({cast<DefinedFunction>(sym), target});
+    adapterTargets[sym] = target;
+    made.push_back({target, &sig, sym});
+    return sym;
+  };
   for (ObjFile *file : ctx.objectFiles) {
+    const WasmObjectFile *wasmObj = file->getWasmObj();
     MutableArrayRef<Symbol *> syms = file->getMutableSymbols();
     size_t i = 0;
-    for (const SymbolRef &ref : file->getWasmObj()->symbols()) {
-      const WasmSymbol &wasmSym =
-          file->getWasmObj()->getWasmSymbol(ref.getRawDataRefImpl());
-      if (i < syms.size() && syms[i] == entry && !wasmSym.isDefined())
-        syms[i] = sym;
-      ++i;
+    for (const SymbolRef &ref : wasmObj->symbols()) {
+      size_t index = i++;
+      const WasmSymbol &wasmSym = wasmObj->getWasmSymbol(ref.getRawDataRefImpl());
+      if (index >= syms.size() || wasmSym.isDefined() ||
+          !wasmSym.isTypeFunction() || !wasmSym.Signature)
+        continue;
+      StringRef name = wasmSym.Info.Name;
+      FunctionSymbol *target;
+      if (name == "main" || name == "__main_argc_argv") {
+        if (relocatable)
+          continue;
+        // On Linux crt1's reference to main is then undefined.
+        if (!wrap || !wrap->isDefined()) {
+          error("undefined symbol: " + toString(*wrapSym) +
+                " (the program's main, under --wrap=main)");
+          return;
+        }
+        target = wrap;
+      } else if (name == "__real_main" && program) {
+        target = program;
+      } else {
+        // With no main, __real_main is an undefined reference to `main`,
+        // which --wrap made without a signature; it takes the reference's.
+        if (name == "__real_main")
+          if (auto *undef = dyn_cast<UndefinedFunction>(syms[index]))
+            if (!undef->signature)
+              undef->signature = wasmSym.Signature;
+        continue;
+      }
+      syms[index] = bind(target, *wasmSym.Signature, name);
     }
   }
 
@@ -1456,7 +1557,9 @@ void SymbolTable::wrapProgramMain(Symbol *wrapSym) {
   // defines __main_void too, as an alias of its main (clang, firebox#EEA),
   // which then prevails and would reach main without __wrap_main; so the
   // start file's own references bind to its own __main_void again.
-  Symbol *start = ctx.arg.entry.empty() ? nullptr : find(ctx.arg.entry);
+  Symbol *start = ctx.arg.entry.empty() || relocatable
+                      ? nullptr
+                      : find(ctx.arg.entry);
   auto *startFile = start ? dyn_cast_or_null<ObjFile>(start->getFile()) : nullptr;
   Symbol *mainVoid = find("__main_void");
   if (!startFile || !mainVoid || !mainVoid->isDefined() ||
@@ -1496,18 +1599,23 @@ void SymbolTable::wrapProgramMain(Symbol *wrapSym) {
 // reference that no object made (a bitcode main LTO dropped, kept by
 // --export=main) has no signature; it takes the entry's.
 void SymbolTable::adaptProgramMain() {
-  auto *main = dyn_cast_or_null<UndefinedFunction>(find("main"));
+  auto *main = dyn_cast_or_null<FunctionSymbol>(find("main"));
   auto *entry = dyn_cast_or_null<DefinedFunction>(find("__main_argc_argv"));
-  if (!main || !entry || !entry->signature || prevailingFunction("main"))
+  if (!main || isa<DefinedFunction>(main) || !entry || !entry->signature ||
+      prevailingFunction("main"))
     return;
+  // A shared library's `main` does not take the name from the program's
+  // main: ELF binds a name to the executable's definition, weak or strong,
+  // over any shared library's.
   auto it = symVariants.find(CachedHashStringRef("main"));
   if (it != symVariants.end()) {
-    // A shared library's main is the one the name binds to.
-    for (Symbol *sym : it->second)
-      if (!isa<UndefinedFunction>(sym))
-        return;
     for (Symbol *sym : it->second) {
-      auto *f = cast<UndefinedFunction>(sym);
+      auto *f = cast<FunctionSymbol>(sym);
+      if (isa<DefinedFunction>(f))
+        return;
+    }
+    for (Symbol *sym : it->second) {
+      auto *f = cast<FunctionSymbol>(sym);
       if (f == main)
         continue;
       if (canAdaptSignature(*f->signature, *entry->signature))
@@ -1525,6 +1633,51 @@ void SymbolTable::adaptProgramMain() {
   replaceWithEntryAdapter(main, entry);
 }
 
+// FIREBOX PATCH (firebox#J38): a Firebox Linux shared library that defines a
+// main exports `main` as main(int, char **), whatever main's shape: what
+// dlsym(handle, "main") returns is called through that prototype, and a wasm
+// table entry is called only through its own type. Its target is the
+// module's __main_argc_argv, which passes a C main what it takes, else its
+// `main`. The module's own references to `main` keep the definition. A hidden
+// main is not exported, and neither is this.
+void SymbolTable::exportModuleMain() {
+  auto *entry = dyn_cast_or_null<DefinedFunction>(find("__main_argc_argv"));
+  auto *main = dyn_cast_or_null<DefinedFunction>(find("main"));
+  if (entry && (entry->isHidden() || !entry->signature))
+    entry = nullptr;
+  if (main && (main->isHidden() || !main->signature))
+    return;
+  FunctionSymbol *target = entry ? static_cast<FunctionSymbol *>(entry) : main;
+  if (!target)
+    return;
+  ValType ptr = ctx.arg.is64.value_or(false) ? ValType::I64 : ValType::I32;
+  auto *sig = make<WasmSignature>();
+  sig->Returns.push_back(ValType::I32);
+  sig->Params.push_back(ValType::I32);
+  sig->Params.push_back(ptr);
+  if (main && *main->signature == *sig)
+    return;
+  if (!canAdaptSignature(*sig, *target->signature))
+    return;
+  Symbol *sym = find("main");
+  if (sym && !isa<DefinedFunction>(sym))
+    return; // a shared library's, or a reference: not this module's main
+  if (sym) {
+    sym = reinterpret_cast<Symbol *>(make<SymbolUnion>());
+    sym->isUsedInRegularObj = true;
+    sym->canInline = true;
+    sym->traced = false;
+    sym->forceExport = false;
+    replaceSymbol<UndefinedFunction>(sym, "main", std::nullopt, std::nullopt, 0,
+                                     nullptr, sig);
+    replace("main", sym);
+  } else {
+    sym = addUndefinedFunction("main", std::nullopt, std::nullopt, 0, nullptr,
+                               sig, false);
+  }
+  replaceWithEntryAdapter(cast<FunctionSymbol>(sym), target);
+}
+
 // After the variants: a __main_argc_argv that nothing defines, or that was
 // demoted, becomes an adapter to the program's `main`, by main's actual
 // signature, as #8ZY adapts a call. It passes argc and argv, which are what
@@ -1532,10 +1685,20 @@ void SymbolTable::adaptProgramMain() {
 // adapter has no value for it and a zero would run main with a NULL
 // environment where Linux passes the real one. (clang's thunk passes envp to
 // a C main: CodeGenModule::EmitMainVoidAlias.)
+//
+// A shared library's __main_argc_argv is the program's main only when the
+// program defines no main of its own: ELF binds `main` to the executable's
+// definition, weak or strong, over any shared library's. A program that
+// defines none runs a shared library's `main`, as crt1's reference to `main`
+// binds to it on Linux, when no library defines __main_argc_argv.
 void SymbolTable::resolveProgramMain() {
-  auto *entry = dyn_cast_or_null<UndefinedFunction>(find("__main_argc_argv"));
-  auto *main = dyn_cast_or_null<DefinedFunction>(find("main"));
+  auto *entry = dyn_cast_or_null<FunctionSymbol>(find("__main_argc_argv"));
+  auto *main = dyn_cast_or_null<FunctionSymbol>(find("main"));
   if (!entry || !entry->signature || !main || !main->signature)
+    return;
+  if (isa<DefinedFunction>(main)
+          ? !isa<UndefinedFunction>(entry) && !isa<SharedFunctionSymbol>(entry)
+          : !isa<SharedFunctionSymbol>(main) || !isa<UndefinedFunction>(entry))
     return;
   if (main->signature->Params.size() > entry->signature->Params.size()) {
     error(toString(*main) + " in " + toString(main->getFile()) +
@@ -1564,6 +1727,9 @@ void SymbolTable::replaceWithEntryAdapter(FunctionSymbol *sym,
   ctx.syntheticFunctions.emplace_back(func);
   replaceSymbol<DefinedFunction>(sym, name, 0, nullptr, func);
   sym->isUsedInRegularObj = true;
+  // A shared definition is called through its import.
+  if (target->isShared())
+    target->isUsedInRegularObj = true;
   adapters.push_back({cast<DefinedFunction>(sym), target});
   adapterTargets[sym] = target;
 }

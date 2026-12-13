@@ -137,6 +137,8 @@ public:
   void extractProgramMain();
   void reconcileProgramMain();
   void redemoteProgramMain();
+  void checkProgramMainThunk();
+  void exportModuleMain();
   void adaptProgramMain();
   void wrapProgramMain(Symbol *wrapSym);
   void resolveProgramMain();
@@ -174,6 +176,7 @@ private:
   // reconcileProgramMain.
   uint32_t nextLinkOrder = 0;
   StringRef demotedMain; // FIREBOX PATCH (firebox#J38): reconcileProgramMain
+  bool checkThunkAfterLTO = false; // FIREBOX PATCH (firebox#J38): the same
 
   // FIREBOX PATCH (firebox#8ZY): see SignatureAdapter.
   llvm::SmallVector<SignatureAdapter, 0> adapters;

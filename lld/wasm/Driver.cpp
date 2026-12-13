@@ -2137,9 +2137,11 @@ static std::vector<WrappedSymbol> addWrappedSymbols(opt::InputArgList &args) {
 
     Symbol *sym = symtab->find(name);
     // FIREBOX PATCH (firebox#J38): a program's main may be defined only as
-    // __main_argc_argv (a C main(int, char **)); `main` is then made an
-    // adapter to it (SymbolTable::adaptProgramMain), which __real_main is.
-    if (!sym && name == "main" && ctx.arg.programMain)
+    // __main_argc_argv (a C main(int, char **)), or not at all; the name is
+    // wrapped all the same, in a -r link too, so __real_main becomes a
+    // reference to `main` as on ELF. In a program link
+    // SymbolTable::wrapProgramMain binds the references to main's names.
+    if (!sym && name == "main" && symtab->isFireboxLinuxLink())
       sym = addUndefined("main");
     if (!sym)
       continue;
@@ -2818,6 +2820,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (errorCount())
     return;
 
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::exportModuleMain.
+  if (ctx.arg.shared && symtab->isFireboxLinuxLink())
+    symtab->exportModuleMain();
+
   // FIREBOX PATCH (firebox#J38): see SymbolTable::resolveProgramMain. After
   // the variants, so `main` is its prevailing definition; before the exports,
   // so a synthesized __main_argc_argv is exported as a compiled one is.
@@ -2831,7 +2837,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (!wrapped.empty())
     wrapSymbols(wrapped);
   // FIREBOX PATCH (firebox#J38): see SymbolTable::wrapProgramMain.
-  if (programMain)
+  if (programMain || (ctx.arg.relocatable && symtab->isFireboxLinuxLink()))
     for (const WrappedSymbol &w : wrapped)
       if (w.sym->getName() == "main")
         symtab->wrapProgramMain(w.wrap);

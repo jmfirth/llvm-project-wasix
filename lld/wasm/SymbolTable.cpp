@@ -712,6 +712,9 @@ Symbol *SymbolTable::addUndefinedFunction(StringRef name,
     if ((flags & WASM_SYMBOL_BINDING_MASK) == WASM_SYMBOL_BINDING_WEAK) {
       lazy->setWeak();
       lazy->signature = sig;
+    } else if (name == "main" && mainDefinedAsEntry()) {
+      // FIREBOX PATCH (firebox#J38): see mainDefinedAsEntry.
+      replaceSym();
     } else {
       lazy->extract();
       if (!ctx.arg.whyExtract.empty())
@@ -1005,6 +1008,10 @@ void SymbolTable::addLazy(StringRef name, InputFile *file) {
     newSym->signature = oldSig;
     return;
   }
+
+  // FIREBOX PATCH (firebox#J38): see mainDefinedAsEntry.
+  if (name == "main" && mainDefinedAsEntry())
+    return;
 
   // FIREBOX PATCH (firebox#J38): the start file's reference to
   // __main_argc_argv stands for Linux crt1's reference to `main` (see
@@ -1319,6 +1326,21 @@ void SymbolTable::extractProgramMain() {
     cast<LazySymbol>(main)->extract();
 }
 
+// And the other way round: a reference to `main`, in a Firebox Linux link of
+// any kind, does not extract an archive member while __main_argc_argv is
+// defined. On Linux a main(int, char **) defines `main`, which the reference
+// then finds, and no archive member is extracted for a defined symbol, weak
+// or strong. Here such a main defines __main_argc_argv only, and the
+// reference reaches it through an adapter (adaptProgramMain, or
+// exportModuleMain in a shared library; a -r output's is made where it is
+// linked).
+bool SymbolTable::mainDefinedAsEntry() {
+  if (!isFireboxLinuxLink())
+    return false;
+  Symbol *entry = find("__main_argc_argv");
+  return entry && entry->isDefined();
+}
+
 // The symbols through which `fn` calls a function directly.
 static SmallVector<DefinedFunction *, 4> directCallees(ObjFile *obj,
                                                        InputFunction *fn) {
@@ -1471,10 +1493,43 @@ void SymbolTable::redemoteProgramMain() {
   // A -r output carries the demoted name only where an input refers to it:
   // ELF -r drops the losing definition, and an undefined `main` left in its
   // place would extract an archive's main in the final link.
-  if (ctx.arg.relocatable && !demotedMain.empty())
+  if (ctx.arg.relocatable && !demotedMain.empty()) {
+    dropDemotedVariants(demotedMain);
     if (Symbol *sym = find(demotedMain))
       if (sym->isUndefined() && !isRelocated(sym))
         sym->isUsedInRegularObj = false;
+  }
+}
+
+// In a -r link, a demoted definition of another signature than a reference
+// to the name is a variant of the name (getFunctionVariant), and with the
+// definition gone the variants would be references of different signatures
+// that no definition reconciles (handleSymbolVariants), a mismatch ELF -r
+// does not have. A demoted one that no relocation refers to is no reference:
+// it leaves the variants, and the name finds a reference that remains.
+void SymbolTable::dropDemotedVariants(StringRef name) {
+  auto it = symVariants.find(CachedHashStringRef(name));
+  if (it == symVariants.end())
+    return;
+  std::vector<Symbol *> &variants = it->second;
+  Symbol *named = find(name);
+  bool droppedNamed = false;
+  llvm::erase_if(variants, [&](Symbol *sym) {
+    if (!isa<UndefinedFunction>(sym) || sym->getFile() || isRelocated(sym))
+      return false;
+    sym->isUsedInRegularObj = false;
+    droppedNamed |= sym == named;
+    return true;
+  });
+  if (droppedNamed && !variants.empty()) {
+    // The variant is written to the output's symbol table now (Writer::
+    // populateSymtab), so it is live as insertName makes a name's symbol;
+    // getFunctionVariant does not set the flag.
+    variants.front()->referenced = !ctx.arg.gcSections;
+    replace(name, variants.front());
+  }
+  if (variants.size() < 2)
+    symVariants.erase(it);
 }
 
 // After LTO: a bitcode file whose __main_argc_argv and `main` were taken for
@@ -1502,6 +1557,24 @@ void SymbolTable::checkProgramMainThunk() {
               toString(main->getFile()));
 }
 
+// FIREBOX PATCH (firebox#J38): which of `file`'s symbols it calls directly,
+// as ObjFile::parse finds them for addUndefinedFunction.
+static std::vector<bool> calledDirectly(ObjFile *file) {
+  std::vector<bool> called(file->getSymbols().size(), false);
+  auto scan = [&](const InputChunk *chunk) {
+    for (const WasmRelocation &rel : chunk->getRelocations())
+      if (rel.Type == R_WASM_FUNCTION_INDEX_LEB && rel.Index < called.size())
+        called[rel.Index] = true;
+  };
+  for (const InputChunk *c : file->functions)
+    scan(c);
+  for (const InputChunk *c : file->segments)
+    scan(c);
+  for (const InputChunk *c : file->customSections)
+    scan(c);
+  return called;
+}
+
 // After -wrap: with --wrap=main every reference to the program's main is a
 // reference to `main`, as on Linux: by that name, and by __main_argc_argv,
 // the name the start file's reference to main has here (and a C
@@ -1510,9 +1583,10 @@ void SymbolTable::checkProgramMainThunk() {
 // the start file would have called it, whatever main's shape (a definition of
 // it, an adapter to the program's `main` (resolveProgramMain), or a shared
 // library's), so it gets argc and argv. Each reference is bound by its own
-// signature: where it differs from its target's, it calls the target through
-// an adapter of its own signature, as #8ZY adapts a call, so the module stays
-// valid and a reference declaring argc and argv passes them. A program with
+// signature (bindReference): where a call's differs from its target's, it
+// calls the target through an adapter of its own signature, as #8ZY adapts a
+// call, so the module stays valid and a reference declaring argc and argv
+// passes them; one that only takes the address takes the target's. A program with
 // no main still links when nothing calls __real_main, as on Linux. The
 // definitions of the names keep them.
 //
@@ -1531,10 +1605,16 @@ void SymbolTable::wrapProgramMain(Symbol *wrapSym) {
   auto *program = dyn_cast_or_null<FunctionSymbol>(find("__main_argc_argv"));
   if (program && (!program->isDefined() || relocatable))
     program = nullptr;
+  // A shared library's calls to __real_main reach its own main
+  // (ownDefinition), as exportModuleMain's do.
+  FunctionSymbol *ownProgram = program;
+  if (auto *def = dyn_cast_or_null<DefinedFunction>(program))
+    ownProgram = ownDefinition(def);
   auto *wrap = dyn_cast_or_null<FunctionSymbol>(wrapSym);
   for (ObjFile *file : ctx.objectFiles) {
     const WasmObjectFile *wasmObj = file->getWasmObj();
     MutableArrayRef<Symbol *> syms = file->getMutableSymbols();
+    std::vector<bool> called = calledDirectly(file);
     size_t i = 0;
     for (const SymbolRef &ref : wasmObj->symbols()) {
       size_t index = i++;
@@ -1557,7 +1637,7 @@ void SymbolTable::wrapProgramMain(Symbol *wrapSym) {
         }
         target = wrap;
       } else if (name == "__real_main" && program) {
-        target = program;
+        target = called[index] ? ownProgram : program;
       } else {
         // With no main, __real_main is an undefined reference to `main`,
         // which --wrap made without a signature; it takes the reference's.
@@ -1567,7 +1647,8 @@ void SymbolTable::wrapProgramMain(Symbol *wrapSym) {
               undef->signature = wasmSym.Signature;
         continue;
       }
-      syms[index] = bindBySignature(target, *wasmSym.Signature, name, true);
+      syms[index] = bindReference(target, *wasmSym.Signature, name,
+                                  called[index], true);
     }
   }
 
@@ -1645,36 +1726,78 @@ Symbol *SymbolTable::bindBySignature(FunctionSymbol *target,
   return sym;
 }
 
+// FIREBOX PATCH (firebox#J38): a reference that -wrap bound to `target` by
+// name. Only one that its file calls directly is bound by its signature
+// (bindBySignature), as only a called reference takes a #8ZY variant
+// (addUndefinedFunction): a wasm call is typed by its callee, a table entry is
+// not. A reference that only takes the address keeps `target` itself, so
+// &foo is one address in every file whatever each declared, as it is without
+// -wrap and on Linux.
+Symbol *SymbolTable::bindReference(FunctionSymbol *target,
+                                   const WasmSignature &sig, StringRef name,
+                                   bool called, bool programMain) {
+  if (!called)
+    return target;
+  return bindBySignature(target, sig, name, programMain);
+}
+
+// FIREBOX PATCH (firebox#J38): see bindWrappedReferences. In a Firebox Linux
+// link a reference to __real_<name> is bound by name after -wrap, whatever
+// it declared, so references of several signatures to it, none defined, are
+// not a mismatch (handleSymbolVariants).
+void SymbolTable::addWrappedName(StringRef name) {
+  wrappedReals.insert(CachedHashStringRef(saver().save("__real_" + name)));
+}
+
 // FIREBOX PATCH (firebox#J38): after -wrap in a Firebox Linux link, for any
-// wrapped symbol. -wrap rebinds references by name, outside symbol
-// resolution, which is where a Firebox Linux link reconciles a reference
-// whose signature differs from its definition's (handleSymbolVariants): a
-// reference to `foo` now reaches __wrap_foo and one to __real_foo reaches
-// `foo`, whatever either declared. Upstream kept such a reference as it was
-// and the module called a function of one type as another, which does not
-// validate. Each one whose signature differs from its new target's is bound
-// by its signature (bindBySignature). A target defined nowhere is left as it
-// is: the link reports it, or the loader binds it by the reference's
-// signature. (wrapProgramMain has already bound main's references.)
-void SymbolTable::bindWrappedReferences(Symbol *sym, Symbol *wrap) {
-  bool programMain = sym->getName() == "main";
+// wrapped name. -wrap rebinds references by name, as ELF does: every
+// reference to `foo` reaches __wrap_foo and every one to __real_foo reaches
+// `foo`. A Firebox Linux link resolves the references of one name across
+// signatures (handleSymbolVariants), so the references are found by the name
+// their object gives them, not by the symbol that name resolved to: a
+// reference whose signature differs from foo's definition's resolved to a
+// variant of its own, which upstream's renaming (wrapSymbols) does not see,
+// and reached `foo` around __wrap_foo. Each is bound to its new target
+// (bindReference): by its signature where it calls a target of another, so
+// the module validates and the call passes what it declares, else to the
+// target itself. A target defined nowhere is bound as it is: the link reports
+// it, or the loader binds it. A symbol local to its file is not the name.
+// (wrapProgramMain binds the references to main's names; this binds the
+// files' own definitions of `main`.)
+void SymbolTable::bindWrappedReferences(StringRef name) {
+  bool programMain = name == "main";
+  std::string realName = ("__real_" + name).str();
+  auto *wrap = dyn_cast_or_null<FunctionSymbol>(find(("__wrap_" + name).str()));
+  // After SymbolTable::wrap, __real_<name> finds what <name> resolved to.
+  auto *real = dyn_cast_or_null<FunctionSymbol>(find(realName));
   for (ObjFile *file : ctx.objectFiles) {
     const WasmObjectFile *wasmObj = file->getWasmObj();
     MutableArrayRef<Symbol *> syms = file->getMutableSymbols();
+    std::vector<bool> called = calledDirectly(file);
     size_t i = 0;
     for (const SymbolRef &ref : wasmObj->symbols()) {
       size_t index = i++;
-      if (index >= syms.size() || (syms[index] != sym && syms[index] != wrap))
-        continue;
       const WasmSymbol &wasmSym =
           wasmObj->getWasmSymbol(ref.getRawDataRefImpl());
-      auto *target = dyn_cast<FunctionSymbol>(syms[index]);
-      if (!target || !target->isDefined() || !target->signature ||
-          !wasmSym.isTypeFunction() || !wasmSym.Signature ||
-          *target->signature == *wasmSym.Signature)
+      if (index >= syms.size() || !wasmSym.isTypeFunction() ||
+          wasmSym.isBindingLocal() || !wasmSym.Signature)
         continue;
-      syms[index] = bindBySignature(target, *wasmSym.Signature,
-                                    wasmSym.Info.Name, programMain);
+      StringRef refName = wasmSym.Info.Name;
+      FunctionSymbol *target;
+      if (refName == name && (!programMain || wasmSym.isDefined()))
+        target = wrap;
+      else if (refName == realName && !programMain)
+        target = real;
+      else
+        continue;
+      if (!target)
+        continue;
+      if (!target->isDefined() || !target->signature ||
+          *target->signature == *wasmSym.Signature)
+        syms[index] = target;
+      else
+        syms[index] = bindReference(target, *wasmSym.Signature, refName,
+                                    called[index], programMain);
     }
   }
 }
@@ -1737,6 +1860,12 @@ void SymbolTable::adaptProgramMain() {
 // through the module's own int (*)(void) would trap. The definition is
 // hidden, so they bind to it in the module. So the program cannot interpose
 // a library's own &main, as it cannot its direct calls to main.
+//
+// The adapters call the module's own definition (ownDefinition): a weak
+// __main_argc_argv, a weak C main(int, char **)'s or the thunk of a weak
+// main of another shape, is imported as well as exported, and the program's
+// own __main_argc_argv would fill the import, so dlsym(handle, "main") would
+// run the program's main, as Linux's does not.
 void SymbolTable::exportModuleMain() {
   auto *entry = dyn_cast_or_null<DefinedFunction>(find("__main_argc_argv"));
   auto *main = dyn_cast_or_null<DefinedFunction>(find("main"));
@@ -1766,7 +1895,7 @@ void SymbolTable::exportModuleMain() {
     auto *ref = cast<FunctionSymbol>(sym);
     if (!ref->signature)
       ref->signature = sig;
-    replaceWithEntryAdapter(ref, entry);
+    replaceWithEntryAdapter(ref, ownDefinition(entry));
     if (!isa<DefinedFunction>(ref) || *ref->signature == *sig)
       return;
     main = cast<DefinedFunction>(ref);
@@ -1787,7 +1916,28 @@ void SymbolTable::exportModuleMain() {
     sym = addUndefinedFunction("main", std::nullopt, std::nullopt, 0, nullptr,
                                sig, false);
   }
-  replaceWithEntryAdapter(cast<FunctionSymbol>(sym), target);
+  replaceWithEntryAdapter(cast<FunctionSymbol>(sym),
+                          ownDefinition(cast<DefinedFunction>(target)));
+}
+
+// FIREBOX PATCH (firebox#J38): the definition `def` as a call from its own
+// module reaches it. A call by a symbol's index reaches an import where the
+// Writer imports the symbol, which it does for a weak definition of default
+// visibility in a shared library (shouldImport), and the loader may fill that
+// import from another module; such a definition is called by a symbol local
+// to its file, for the same function.
+FunctionSymbol *SymbolTable::ownDefinition(DefinedFunction *def) {
+  if (!ctx.arg.shared || !def->isWeak() || def->isHidden() ||
+      !def->function)
+    return def;
+  auto *sym = reinterpret_cast<Symbol *>(make<SymbolUnion>());
+  sym->canInline = true;
+  sym->traced = false;
+  sym->forceExport = false;
+  replaceSymbol<DefinedFunction>(sym, def->getName(), WASM_SYMBOL_BINDING_LOCAL,
+                                 def->getFile(), def->function);
+  sym->isUsedInRegularObj = true;
+  return cast<FunctionSymbol>(sym);
 }
 
 // After the variants: a __main_argc_argv that nothing defines, or that was
@@ -1870,7 +2020,9 @@ void SymbolTable::addAdapter(DefinedFunction *adapter, FunctionSymbol *target,
 // returns environ, initializing it first as the start does. Called by index,
 // it is reached wherever libc is, a static archive (extracted before LTO by
 // extractEnvpProvider) or libc.so. A link with no libc that defines it has no
-// environment, and the adapter passes zero.
+// environment, and the adapter passes zero; a link with the family's start
+// file has the family's libc, and a provider missing there is an error, not
+// a NULL envp (wasix-libc's definition names this caller).
 static constexpr StringLiteral envpProviderName = "__wasilibc_get_environ";
 
 FunctionSymbol *SymbolTable::envpProvider(const WasmSignature &from,
@@ -1882,8 +2034,15 @@ FunctionSymbol *SymbolTable::envpProvider(const WasmSignature &from,
   if (!f || !f->isDefined() || !f->signature ||
       !f->signature->Params.empty() || f->signature->Returns.size() != 1 ||
       (f->signature->Returns[0] != ValType::I32 &&
-       f->signature->Returns[0] != ValType::I64))
+       f->signature->Returns[0] != ValType::I64)) {
+    Symbol *mark = find("__fbx_linux_crt1");
+    if (mark && mark->isDefined())
+      error(Twine(envpProviderName) +
+            " is not defined as a function returning environ: a main that "
+            "takes envp is called from a reference that does not pass it, "
+            "and the start file's libc provides it");
     return nullptr;
+  }
   // A shared definition is called through its import.
   f->isUsedInRegularObj = true;
   return f;
@@ -1892,10 +2051,16 @@ FunctionSymbol *SymbolTable::envpProvider(const WasmSignature &from,
 // FIREBOX PATCH (firebox#J38): see envpProvider. Before LTO, in a link that
 // wraps main, whose __wrap_main may take envp: a static libc's member is
 // extracted while the link can still take it, and the link's garbage
-// collection drops it if no adapter calls it.
+// collection drops it if no adapter calls it. A bitcode definition, from an
+// archive member or an input file, is kept through LTO: the adapters that
+// call it are made after LTO, and LTO drops a definition nothing outside
+// the bitcode uses.
 void SymbolTable::extractEnvpProvider() {
   if (auto *lazy = dyn_cast_or_null<LazySymbol>(find(envpProviderName)))
     lazy->extract();
+  if (Symbol *sym = find(envpProviderName))
+    if (sym->isDefined())
+      sym->isUsedInRegularObj = true;
 }
 
 void SymbolTable::replaceWithUndefined(Symbol *sym) {
@@ -2009,6 +2174,12 @@ void SymbolTable::handleSymbolVariants() {
           defined = f;
           break;
         }
+
+    // FIREBOX PATCH (firebox#J38): references to __real_foo, under
+    // --wrap=foo, are bound by name after -wrap (bindWrappedReferences).
+    if (!defined && fireboxLinux &&
+        wrappedReals.contains(CachedHashStringRef(symName)))
+      continue;
 
     // If there are no definitions, and the undefined symbols disagree on
     // the signature, there is not we can do since we don't know which one

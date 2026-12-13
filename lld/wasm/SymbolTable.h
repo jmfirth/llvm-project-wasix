@@ -148,7 +148,8 @@ public:
   void exportModuleMain();
   void adaptProgramMain();
   void wrapProgramMain(Symbol *wrapSym);
-  void bindWrappedReferences(Symbol *sym, Symbol *wrap);
+  void addWrappedName(StringRef name);
+  void bindWrappedReferences(StringRef name);
   void extractEnvpProvider();
   void resolveProgramMain();
 
@@ -166,6 +167,11 @@ private:
   void replaceWithEntryAdapter(FunctionSymbol *sym, FunctionSymbol *target);
   Symbol *bindBySignature(FunctionSymbol *target, const WasmSignature &sig,
                           StringRef name, bool programMain);
+  Symbol *bindReference(FunctionSymbol *target, const WasmSignature &sig,
+                        StringRef name, bool calledDirectly, bool programMain);
+  FunctionSymbol *ownDefinition(DefinedFunction *def);
+  bool mainDefinedAsEntry();
+  void dropDemotedVariants(StringRef name);
   FunctionSymbol *envpProvider(const WasmSignature &from,
                                const WasmSignature &to);
   void addAdapter(DefinedFunction *adapter, FunctionSymbol *target,
@@ -205,6 +211,8 @@ private:
     Symbol *adapter;
   };
   llvm::SmallVector<BoundReference, 0> boundReferences;
+  // FIREBOX PATCH (firebox#J38): see addWrappedName.
+  llvm::DenseSet<llvm::CachedHashStringRef> wrappedReals;
 
   // FIREBOX PATCH (firebox#7JX): see addSharedReference. Each name, with the
   // first shared library that references it non-weakly (for --why-extract),

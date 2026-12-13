@@ -407,8 +407,53 @@
 # RWV:     Body: 41E2000B
 # RWV-NOT: Body: 41E1000B
 
+## A -r link that demotes the weak main of another signature than a
+## reference to `main` keeps the reference only (as ELF -r): the demoted
+## definition is no second reference of another signature. The same after a
+## -r --wrap=main, whose __real_main is a reference to `main`.
+# RUN: wasm-ld -r --firebox-linux %t/caller.o %t/rwv.o %t/argv.o -o %t/rdem.o
+# RUN: wasm-ld %t/start.o %t/rdem.o --export=call_main -o %t/rdem.wasm
+# RUN: obj2yaml %t/rdem.wasm | FileCheck %s --check-prefix=RDEM
+# RUN: wasm-ld -r --firebox-linux %t/rwv.o %t/argv.o %t/caller.o -o %t/rdem2.o
+# RUN: wasm-ld %t/start.o %t/rdem2.o --export=call_main -o %t/rdem2.wasm
+# RUN: obj2yaml %t/rdem2.wasm | FileCheck %s --check-prefix=RDEM
+# RUN: wasm-ld -r --firebox-linux --wrap=main %t/wrapmain.o -o %t/rrw1.o
+# RUN: wasm-ld -r --firebox-linux %t/rrw1.o %t/rwv.o %t/argv.o -o %t/rrw2.o
+# RUN: wasm-ld %t/start.o %t/rrw2.o -o %t/rrw2.wasm
+# RUN: obj2yaml %t/rrw2.wasm | FileCheck %s --check-prefix=RDEM
+# RDEM-NOT: Body: 41E2000B
+
+## A reference to `main` extracts no archive member while __main_argc_argv
+## is defined (a C main(int, char **), here a weak one, or a strong one, the
+## archive before or after the reference), as on Linux the main it defines
+## is found; the reference reaches it. So in a -r link.
+# RUN: wasm-ld %t/start.o %t/weakargv.o %t/refv.o %t/libmain.a --export=use_main -o %t/arentry.wasm
+# RUN: obj2yaml %t/arentry.wasm | FileCheck %s --check-prefixes=ARENTRY,BYNAME
+# RUN: wasm-ld %t/start.o %t/argv.o %t/libmain.a %t/refv.o --export=use_main -o %t/arentry2.wasm
+# RUN: obj2yaml %t/arentry2.wasm | FileCheck %s --check-prefixes=ARENTRY,BYNAME
+# RUN: wasm-ld -r --firebox-linux %t/weakargv.o %t/refv.o %t/libmain.a -o %t/arentryr.o
+# RUN: obj2yaml %t/arentryr.o | FileCheck %s --check-prefix=ARENTRY
+# ARENTRY-NOT: Body: 412B0B
+
+## A shared library's exported main, and its own references to main, call
+## its own main where that is weak, so imported as well as exported: not the
+## import, which the program's main would fill.
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared %t/weakargv.o %t/refv.o -o %t/soweak.so
+# RUN: obj2yaml %t/soweak.so | FileCheck %s --check-prefix=SOWEAK
+# RUN: obj2yaml %t/soweak.so | FileCheck %s --check-prefix=SOWEAKREF
+# SOWEAK:         - Name: __main_argc_argv
+# SOWEAK-NEXT:      Kind: FUNCTION
+# SOWEAK-NEXT:      Index: [[#SWDEF:]]
+# SOWEAK:         Body: 2000200110[[#%.2X,SWDEF]]0B
+# SOWEAKREF:      - Name: __main_argc_argv
+# SOWEAKREF-NEXT:   Kind: FUNCTION
+# SOWEAKREF-NEXT:   Index: [[#SWREF:]]
+# SOWEAKREF:      Body: 4100410010[[#%.2X,SWREF]]0B
+
 ## A __wrap_main that takes envp gets environ, from libc's accessor, as the
-## start file passes the program's main; a link with no libc passes zero.
+## start file passes the program's main. A link with the family's start file
+## has its libc, and one without the accessor is an error, not a NULL envp; a
+## link with no start file and no libc passes zero.
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wrape.s -o %t/wrape.o
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/getenv.s -o %t/getenv.o
 # RUN: rm -f %t/libgetenv.a && llvm-ar rc %t/libgetenv.a %t/getenv.o
@@ -422,9 +467,23 @@
 # WRAPENVP-NEXT:   Index: [[#GEIDX:]]
 # WRAPENVP:      Body: 2000200110[[#%.2X,GEIDX]]10[[#%.2X,WEIDX]]0B
 # WRAPENVP:      Name: 'main_adapter:__main_argc_argv'
-# RUN: wasm-ld %t/start.o %t/wrape.o %t/argv.o --wrap=main --export=__wrap_main -o %t/wrapez.wasm
+# RUN: not wasm-ld %t/start.o %t/wrape.o %t/argv.o --wrap=main --export=__wrap_main -o %t/wrapeerr.wasm 2>&1 | FileCheck %s --check-prefix=WRAPENVPERR
+# WRAPENVPERR: error: __wasilibc_get_environ is not defined as a function returning environ
+# RUN: wasm-ld --firebox-linux %t/plainstart.o %t/wrape.o %t/argv.o --wrap=main --export=__wrap_main -o %t/wrapez.wasm
 # RUN: obj2yaml %t/wrapez.wasm | FileCheck %s --check-prefix=WRAPENVPZ
 # WRAPENVPZ: Body: 20002001410010{{[0-9A-F]+}}0B
+## An accessor in bitcode, an archive member's or an input file's, is kept
+## through LTO for the adapter made after it.
+# RUN: llvm-as %t/getenv.ll -o %t/getenv.bc
+# RUN: rm -f %t/libgetenvbc.a && llvm-ar rc %t/libgetenvbc.a %t/getenv.bc
+# RUN: wasm-ld %t/start.o %t/wrape.o %t/argv.o %t/libgetenvbc.a --wrap=main --export=__wrap_main -o %t/wrapebc.wasm
+# RUN: obj2yaml %t/wrapebc.wasm | FileCheck %s --check-prefix=WRAPENVPBC
+# RUN: wasm-ld %t/start.o %t/wrape.o %t/argv.o %t/getenv.bc --wrap=main --export=__wrap_main -o %t/wrapebc2.wasm
+# RUN: obj2yaml %t/wrapebc2.wasm | FileCheck %s --check-prefix=WRAPENVPBC
+# WRAPENVPBC:      - Name: __wrap_main
+# WRAPENVPBC-NEXT:   Kind: FUNCTION
+# WRAPENVPBC-NEXT:   Index: [[#WBIDX:]]
+# WRAPENVPBC:      Body: 2000200110{{[0-9A-F][0-9A-F]}}10[[#%.2X,WBIDX]]0B
 
 ## --wrap=main in a shared library binds each reference by its signature: a
 ## call to main(void) reaches __wrap_main(int, char **) through an adapter.
@@ -443,6 +502,23 @@
 # RUN: obj2yaml %t/wrapfoo.wasm | FileCheck %s --check-prefix=WRAPFOO
 # WRAPFOO-DAG: Name: 'signature_adapter:foo'
 # WRAPFOO-DAG: Name: 'signature_adapter:__real_foo'
+
+## A reference of another signature than foo's definition is a variant of
+## foo's own, and reaches __wrap_foo all the same, as on Linux; references to
+## __real_foo of different signatures reach foo. A reference that only takes
+## foo's address takes __wrap_foo's, whatever it declared: &foo is one
+## address.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/callfoo2.s -o %t/callfoo2.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/realfoo2.s -o %t/realfoo2.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/addrfoo.s -o %t/addrfoo.o
+# RUN: wasm-ld %t/start.o %t/argv.o %t/wrapfoo.o %t/foo.o %t/callfoo2.o %t/realfoo2.o %t/addrfoo.o --wrap=foo --export=__wrap_foo --export=call_foo2 --export=call_real2 --export=addr_eq -o %t/wrapvar.wasm
+# RUN: obj2yaml %t/wrapvar.wasm | FileCheck %s --check-prefix=WRAPVAR
+# RUN: obj2yaml %t/wrapvar.wasm | FileCheck %s --check-prefix=WRAPADDR
+# WRAPVAR:      - Name: __wrap_foo
+# WRAPVAR-NEXT:   Kind: FUNCTION
+# WRAPVAR-NEXT:   Index: [[#WFIDX:]]
+# WRAPVAR:      Body: 200010[[#%X,WFIDX+128]]808080000B
+# WRAPADDR:     Body: 41[[ADDR:[0-9A-F]{10}]]41[[ADDR]]460B
 
 ## __main_argc_argv is not wrapped: it names the program's main, which
 ## --wrap=main wraps.
@@ -826,3 +902,34 @@ foo:
   .functype foo () -> (i32)
   i32.const 5
   end_function
+#--- callfoo2.s
+.functype foo (i32) -> (i32)
+.globl call_foo2
+call_foo2:
+  .functype call_foo2 (i32) -> (i32)
+  local.get 0
+  call foo
+  end_function
+#--- realfoo2.s
+.functype __real_foo () -> (i32)
+.globl call_real2
+call_real2:
+  .functype call_real2 () -> (i32)
+  call __real_foo
+  end_function
+#--- addrfoo.s
+.functype foo () -> ()
+.functype __wrap_foo (i32) -> (i32)
+.globl addr_eq
+addr_eq:
+  .functype addr_eq () -> (i32)
+  i32.const foo
+  i32.const __wrap_foo
+  i32.eq
+  end_function
+#--- getenv.ll
+target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
+target triple = "wasm32-unknown-linux-muslfirebox"
+define ptr @__wasilibc_get_environ() {
+  ret ptr inttoptr (i32 77 to ptr)
+}

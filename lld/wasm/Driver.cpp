@@ -2110,6 +2110,9 @@ struct WrappedSymbol {
   Symbol *sym;
   Symbol *real;
   Symbol *wrap;
+  // FIREBOX PATCH (firebox#J38): the wrapped name; `sym` may be replaced in
+  // place by then (SymbolTable::handleSymbolVariants).
+  StringRef name;
 };
 
 static Symbol *addUndefined(StringRef name,
@@ -2164,7 +2167,10 @@ static std::vector<WrappedSymbol> addWrappedSymbols(opt::InputArgList &args) {
     Symbol *real = addUndefined(saver().save("__real_" + name));
     Symbol *wrap =
         addUndefined(saver().save("__wrap_" + name), sym->getSignature());
-    v.push_back({sym, real, wrap});
+    v.push_back({sym, real, wrap, name});
+    // FIREBOX PATCH (firebox#J38): see SymbolTable::bindWrappedReferences.
+    if (symtab->isFireboxLinuxLink() && !ctx.arg.relocatable && name != "main")
+      symtab->addWrappedName(name);
 
     // We want to tell LTO not to inline symbols to be overwritten
     // because LTO doesn't know the final symbol contents after renaming.
@@ -2858,11 +2864,11 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // bindWrappedReferences.
   if (fireboxLinux) {
     for (const WrappedSymbol &w : wrapped)
-      if (w.sym->getName() == "main")
+      if (w.name == "main")
         symtab->wrapProgramMain(w.wrap);
     if (!ctx.arg.relocatable)
       for (const WrappedSymbol &w : wrapped)
-        symtab->bindWrappedReferences(w.sym, w.wrap);
+        symtab->bindWrappedReferences(w.name);
   }
   if (errorCount())
     return;

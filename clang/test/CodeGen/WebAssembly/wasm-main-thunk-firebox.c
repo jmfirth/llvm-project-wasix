@@ -10,6 +10,9 @@
 // RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -DDECL %s | FileCheck %s --check-prefix=NONE
 // RUN: %clang_cc1 -triple wasm32-unknown-wasi -emit-llvm -o - -DVOID %s | FileCheck %s --check-prefix=NONE
 // RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -O2 -DBODY %s | FileCheck %s --check-prefix=OPT
+// RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -O2 -fvisibility=hidden -DVOID %s | FileCheck %s --check-prefixes=USED,OPTHID
+// RUN: %clang_cc1 -triple wasm64-unknown-linux-muslfirebox -emit-llvm -o - -O2 -fvisibility=hidden -std=gnu17 -Wno-main-return-type -DVOIDRET %s | FileCheck %s --check-prefixes=USED,OPTGONE
+// RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -DVOID %s | FileCheck %s --check-prefix=USED
 // RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -ffreestanding -DARGV %s | FileCheck %s --check-prefix=FREE
 // RUN: %clang_cc1 -triple wasm64-unknown-linux-muslfirebox -emit-llvm -o - -ffreestanding -DARGV %s | FileCheck %s --check-prefix=FREE
 // RUN: %clang_cc1 -triple wasm32-unknown-linux-muslfirebox -emit-llvm -o - -DARGV %s | FileCheck %s --check-prefix=HOSTED
@@ -141,3 +144,15 @@ int call(void) { return main(); }
 // OPT-NEXT: %{{.*}} = tail call {{.*}}i32 @__main_argc_argv.body()
 // OPT-NOT: call {{.*}}@f()
 // OPT: }
+
+// The alias is kept (llvm.compiler.used) whatever the optimiser makes of the
+// call (firebox#MFJ): main hidden, it resolves the alias and calls `main`
+// itself; main without effects, it deletes the call. The alias is what then
+// tells the linker that the thunk is this TU's main's.
+// USED: @llvm.compiler.used = appending global [1 x ptr] [ptr @__main_argc_argv.body], section "llvm.metadata"
+// USED: @__main_argc_argv.body = internal alias
+// OPTHID: define hidden {{.*}}i32 @__main_argc_argv(
+// OPTHID: tail call {{.*}}i32 @main()
+// OPTGONE: define hidden {{.*}}i32 @__main_argc_argv(
+// OPTGONE-NEXT: entry:
+// OPTGONE-NEXT: ret i32 0

@@ -7905,8 +7905,14 @@ void CodeGenModule::EmitMainVoidAlias() {
         if (F->hasFnAttribute(Kind))
           Attrs.addAttribute(F->getFnAttribute(Kind));
       Thunk->addFnAttrs(Attrs);
+      // The alias is kept (llvm.compiler.used) even once the optimiser has
+      // resolved the call to `main` or deleted it, which it does when main
+      // cannot be interposed and has no effects: it is what still tells the
+      // linker that this thunk is this TU's main's (lld/wasm thunkOfMain,
+      // firebox#MFJ).
       auto *Body = llvm::GlobalAlias::create(
           llvm::GlobalValue::InternalLinkage, "__main_argc_argv.body", F);
+      addCompilerUsedGlobal(Body);
       llvm::IRBuilder<> B(llvm::BasicBlock::Create(Ctx, "entry", Thunk));
       // argc, argv and envp, as many as main takes, its variable arguments
       // included.

@@ -500,12 +500,13 @@ Symbol *SymbolTable::addDefinedFunction(StringRef name, uint32_t flags,
     if (getFunctionVariant(s, &function->signature, file, &variant))
       // New variant, always replace
       replaceSym(variant);
-    // FIREBOX PATCH (firebox#J38): the variant of this signature decides,
-    // not the primary symbol (of another signature): upstream asked whether
-    // the primary gives way, so a strong definition silently replaced a
-    // strong one of its own signature whenever a weak definition of another
-    // signature had been linked between them.
-    else if (shouldReplace(variant, file, flags))
+    // FIREBOX PATCH (firebox#J38): in a Firebox Linux link the variant of
+    // this signature decides, not the primary symbol (of another signature):
+    // upstream asked whether the primary gives way, so a strong definition
+    // silently replaced a strong one of its own signature whenever a weak
+    // definition of another signature had been linked between them. Other
+    // targets keep upstream's rule (isFireboxLinuxLink).
+    else if (shouldReplace(isFireboxLinuxLink() ? variant : s, file, flags))
       // Variant already exists, replace it after checking shouldReplace
       replaceSym(variant);
 
@@ -1187,6 +1188,27 @@ static bool canAdaptSignature(const WasmSignature &a, const WasmSignature &b) {
   return true;
 }
 
+// FIREBOX PATCH (firebox#J38): whether this is a Firebox Linux link, whose
+// symbols resolve as ELF resolves them across signature variants
+// (handleSymbolVariants) and whose program's main resolves as Linux's does
+// (isProgramMainLink). Three signals, any of which suffices: the clang
+// driver passes --firebox-linux on every link it makes for the target; the
+// linker runs as the family's dialect (<arch>-unknown-linux-muslfirebox-ld,
+// or ld on a wasm host); or the family's start file is an input, which
+// defines the mark __fbx_linux_crt1 (wasix-libc crt1-command.c). The mark
+// covers what links a program without the driver (rustc's wasm-ld, a build
+// system's), and the flag covers a driver whose sysroot's start files are
+// older than the mark: the two ship on different clocks. The start file
+// precedes the program's inputs, so the mark is defined before the archives
+// are read (addLazy) and before the definitions it orders
+// (addDefinedFunction). Other wasm targets keep upstream's resolution.
+bool SymbolTable::isFireboxLinuxLink() {
+  if (ctx.arg.fireboxLinux)
+    return true;
+  Symbol *mark = find("__fbx_linux_crt1");
+  return mark && mark->isDefined();
+}
+
 // FIREBOX PATCH (firebox#J38): the order in which a definition's file joined
 // the link (SymbolTable::addFile), the order ELF resolves symbols in. A
 // synthetic definition has no file and comes last.
@@ -1261,22 +1283,10 @@ void SymbolTable::demoteFunction(StringRef name) {
 // does not prevail and is dropped, and the definition the adapter will call
 // is kept. (After LTO the two definitions could sit in one LTO object.)
 
-// Whether this is such a link: the family's start file is an input (it
-// defines the mark __fbx_linux_crt1, wasix-libc crt1-command.c), or the
-// linker runs as the family's dialect (<arch>-unknown-linux-muslfirebox-ld,
-// or ld on a wasm host), and the output is a program, not -shared or -r. The
-// mark keys it on what makes the link a family program, so every way of
-// linking one (cc, rustc, wasm-ld by any name, in the guest or on the host)
-// gets it with nothing on the command line. The start file precedes the
-// program's inputs, so the mark is defined before any archive is read
-// (addLazy). Other wasm targets are unchanged.
+// Whether this is such a link: a Firebox Linux link whose output is a
+// program, not -shared or -r.
 bool SymbolTable::isProgramMainLink() {
-  if (ctx.arg.relocatable || ctx.arg.shared)
-    return false;
-  if (ctx.arg.gnuDialect)
-    return true;
-  Symbol *mark = find("__fbx_linux_crt1");
-  return mark && mark->isDefined();
+  return !ctx.arg.relocatable && !ctx.arg.shared && isFireboxLinuxLink();
 }
 
 // An archive member that defines only `main` is extracted when the program
@@ -1289,8 +1299,68 @@ void SymbolTable::extractProgramMain() {
     cast<LazySymbol>(main)->extract();
 }
 
+// The functions `fn` calls directly, each with whether the call names it
+// through a symbol local to the file.
+static SmallVector<std::pair<InputFunction *, bool>, 4>
+directCallees(ObjFile *obj, InputFunction *fn) {
+  SmallVector<std::pair<InputFunction *, bool>, 4> callees;
+  for (const WasmRelocation &rel : fn->getRelocations())
+    if (rel.Type == R_WASM_FUNCTION_INDEX_LEB)
+      if (auto *f = dyn_cast<DefinedFunction>(obj->getSymbol(rel)))
+        if (f->function)
+          callees.push_back({f->function, f->isLocal()});
+  return callees;
+}
+
+// Whether `entry` is the thunk clang emits beside `main` in main's own TU,
+// which calls that TU's main through a local alias (__main_argc_argv.body):
+// then the two are one main. One file is one TU unless it is the output of a
+// -r partial link, which can hold one TU's __main_argc_argv and another's
+// `main`, so a compiled object is asked whether the thunk is, or calls,
+// main's own function, or calls through a local symbol the function main
+// itself calls. That last is the shape clang gave a main(void) before
+// firebox#J38 round 4, still found in objects and archives it built:
+// WebAssemblyFixFunctionBitcasts renamed the body __original_main and made
+// `main` a wrapper calling it, which the thunk's local alias calls too. A
+// local symbol is only ever its own TU's. Anything else takes the two-file
+// path, where two strong mains are a duplicate: a thunk that does not call
+// its main is not told apart from a C main(int, char **) of another TU, and
+// the failure is the loud one. A bitcode file is one module.
+static bool isOwnThunk(DefinedFunction *entry, DefinedFunction *main) {
+  if (entry->getFile() != main->getFile())
+    return false;
+  auto *obj = dyn_cast<ObjFile>(entry->getFile());
+  if (!obj)
+    return true;
+  if (!entry->function || !main->function)
+    return false;
+  if (entry->function == main->function)
+    return true;
+  auto mainCallees = directCallees(obj, main->function);
+  for (auto [callee, local] : directCallees(obj, entry->function)) {
+    if (callee == main->function)
+      return true;
+    if (local)
+      for (auto [mainCallee, unused] : mainCallees)
+        if (mainCallee == callee)
+          return true;
+  }
+  return false;
+}
+
 void SymbolTable::reconcileProgramMain() {
   Symbol *entryRef = find("__main_argc_argv");
+  // A data `main` beside the program's main function is a duplicate main, as
+  // it is on Linux. (Beside a function `main` it is already a type mismatch.)
+  if (auto *data = dyn_cast_or_null<DefinedData>(find("main")))
+    if (auto *entry = prevailingFunction("__main_argc_argv"))
+      if (!data->isWeak() && !entry->isWeak() &&
+          !ctx.arg.allowMultipleDefinition) {
+        errorOrWarn("duplicate symbol: main\n>>> defined in " +
+                    toString(data->getFile()) + "\n>>> defined in " +
+                    toString(entry->getFile()));
+        return;
+      }
   DefinedFunction *main = prevailingFunction("main");
   if (!entryRef || !main)
     return;
@@ -1300,7 +1370,7 @@ void SymbolTable::reconcileProgramMain() {
     main->isUsedInRegularObj = true;
     return;
   }
-  if (entry->getFile() == main->getFile())
+  if (isOwnThunk(entry, main))
     return;
   if (!entry->isWeak() && !main->isWeak() &&
       !ctx.arg.allowMultipleDefinition) {
@@ -1313,10 +1383,105 @@ void SymbolTable::reconcileProgramMain() {
   }
   if (prevailsOver(entry, main)) {
     entry->isUsedInRegularObj = true;
-    demoteFunction("main");
+    demotedMain = "main";
   } else {
     main->isUsedInRegularObj = true;
-    demoteFunction("__main_argc_argv");
+    demotedMain = "__main_argc_argv";
+  }
+  demoteFunction(demotedMain);
+}
+
+// After LTO: the name reconcileProgramMain demoted stays undefined. LTO
+// drops a demoted bitcode definition, as it does any that does not prevail,
+// except where it cannot: ThinLTO keeps a non-prevailing definition that an
+// alias refers to (clang's thunk TU aliases its main as
+// __main_argc_argv.body and __main_void), and the LTO object's definition
+// would then fill the demoted name, running the losing main.
+void SymbolTable::redemoteProgramMain() {
+  if (!demotedMain.empty())
+    demoteFunction(demotedMain);
+}
+
+// After -wrap: with --wrap=main the start file's reference to the program's
+// main, __main_argc_argv, is a reference to `main` as crt1's is on Linux, so
+// it calls __wrap_main, through an adapter of the start file's signature.
+// __real_main is `main`, which is the program's main or an adapter to it
+// (adaptProgramMain), whatever main's shape. The definitions of
+// __main_argc_argv keep their name.
+void SymbolTable::wrapProgramMain(Symbol *wrapSym) {
+  auto *entry = dyn_cast_or_null<DefinedFunction>(find("__main_argc_argv"));
+  if (!entry || !entry->signature)
+    return;
+  // On Linux crt1's reference to main is then undefined.
+  auto *wrap = dyn_cast_or_null<DefinedFunction>(wrapSym);
+  if (!wrap || !wrap->signature) {
+    error("undefined symbol: " + toString(*wrapSym) +
+          " (the program's main, under --wrap=main)");
+    return;
+  }
+  if (!canAdaptSignature(*entry->signature, *wrap->signature)) {
+    error(toString(*wrap) + " in " + toString(wrap->getFile()) +
+          " has signature " + toString(*wrap->signature) +
+          ", which the start file cannot call as main");
+    return;
+  }
+  auto *sym = reinterpret_cast<Symbol *>(make<SymbolUnion>());
+  sym->canInline = true;
+  sym->traced = false;
+  sym->forceExport = false;
+  StringRef debugName = saver().save("main_adapter:__wrap_main");
+  auto *func = make<SyntheticFunction>(*entry->signature, entry->getName(),
+                                       debugName);
+  func->setBody(unreachableFn); // until the Writer writes the call
+  ctx.syntheticFunctions.emplace_back(func);
+  replaceSymbol<DefinedFunction>(sym, debugName, WASM_SYMBOL_BINDING_LOCAL,
+                                 nullptr, func);
+  sym->isUsedInRegularObj = true;
+  adapters.push_back({cast<DefinedFunction>(sym), wrap});
+  adapterTargets[sym] = wrap;
+  for (ObjFile *file : ctx.objectFiles) {
+    MutableArrayRef<Symbol *> syms = file->getMutableSymbols();
+    size_t i = 0;
+    for (const SymbolRef &ref : file->getWasmObj()->symbols()) {
+      const WasmSymbol &wasmSym =
+          file->getWasmObj()->getWasmSymbol(ref.getRawDataRefImpl());
+      if (i < syms.size() && syms[i] == entry && !wasmSym.isDefined())
+        syms[i] = sym;
+      ++i;
+    }
+  }
+
+  // The start file calls the program's main through its own __main_void,
+  // which reads argc and argv and calls __main_argc_argv. A main(void) TU
+  // defines __main_void too, as an alias of its main (clang, firebox#EEA),
+  // which then prevails and would reach main without __wrap_main; so the
+  // start file's own references bind to its own __main_void again.
+  Symbol *start = ctx.arg.entry.empty() ? nullptr : find(ctx.arg.entry);
+  auto *startFile = start ? dyn_cast_or_null<ObjFile>(start->getFile()) : nullptr;
+  Symbol *mainVoid = find("__main_void");
+  if (!startFile || !mainVoid || !mainVoid->isDefined() ||
+      mainVoid->getFile() == startFile)
+    return;
+  const WasmObjectFile *wasmObj = startFile->getWasmObj();
+  MutableArrayRef<Symbol *> syms = startFile->getMutableSymbols();
+  size_t i = 0;
+  for (const SymbolRef &ref : wasmObj->symbols()) {
+    const WasmSymbol &wasmSym = wasmObj->getWasmSymbol(ref.getRawDataRefImpl());
+    if (i < syms.size() && syms[i] == mainVoid && wasmSym.isDefined() &&
+        wasmSym.isTypeFunction()) {
+      InputFunction *own =
+          startFile->functions[wasmSym.Info.ElementIndex -
+                               wasmObj->getNumImportedFunctions()];
+      auto *bridge = reinterpret_cast<Symbol *>(make<SymbolUnion>());
+      bridge->canInline = true;
+      bridge->traced = false;
+      bridge->forceExport = false;
+      replaceSymbol<DefinedFunction>(bridge, mainVoid->getName(),
+                                     WASM_SYMBOL_BINDING_LOCAL, startFile, own);
+      bridge->isUsedInRegularObj = true;
+      syms[i] = bridge;
+    }
+    ++i;
   }
 }
 
@@ -1452,6 +1617,7 @@ DefinedFunction *SymbolTable::createUndefinedStub(const WasmSignature &sig) {
 // Remove any variant symbols that were created due to function signature
 // mismatches.
 void SymbolTable::handleSymbolVariants() {
+  bool fireboxLinux = isFireboxLinuxLink();
   for (auto pair : symVariants) {
     // Push the initial symbol onto the list of variants.
     StringRef symName = pair.first.val();
@@ -1478,25 +1644,35 @@ void SymbolTable::handleSymbolVariants() {
     // first definition in variant order, weak or not, and every caller then
     // reached it: a weak main(void) linked ahead of a strong `int main(int)`
     // ran instead of it, and two strong definitions linked.
+    // Other targets keep upstream's rule (isFireboxLinuxLink).
     FunctionSymbol *defined = nullptr;
-    for (auto *symbol : variants) {
-      auto *f = dyn_cast<DefinedFunction>(symbol);
-      if (!f)
-        continue;
-      if (defined && !defined->isWeak() && !f->isWeak() &&
-          !ctx.arg.allowMultipleDefinition) {
-        const Symbol *first = prevailsOver(f, defined) ? f : defined;
-        const Symbol *second = first == f ? defined : f;
-        errorOrWarn("duplicate symbol: " + toString(*f) + "\n>>> defined in " +
-                    toString(first->getFile()) + "\n>>> defined in " +
-                    toString(second->getFile()));
+    if (fireboxLinux) {
+      for (auto *symbol : variants) {
+        auto *f = dyn_cast<DefinedFunction>(symbol);
+        if (!f)
+          continue;
+        if (defined && !defined->isWeak() && !f->isWeak() &&
+            !ctx.arg.allowMultipleDefinition) {
+          const Symbol *first = prevailsOver(f, defined) ? f : defined;
+          const Symbol *second = first == f ? defined : f;
+          errorOrWarn("duplicate symbol: " + toString(*f) +
+                      "\n>>> defined in " + toString(first->getFile()) +
+                      "\n>>> defined in " + toString(second->getFile()));
+        }
+        if (!defined || prevailsOver(f, defined))
+          defined = f;
       }
-      if (!defined || prevailsOver(f, defined))
-        defined = f;
+      // The prevailing definition is the one the name finds.
+      if (defined)
+        replace(symName, defined);
+    } else {
+      for (auto *symbol : variants) {
+        if (auto f = dyn_cast<DefinedFunction>(symbol)) {
+          defined = f;
+          break;
+        }
+      }
     }
-    // The prevailing definition is the one the name finds.
-    if (defined)
-      replace(symName, defined);
     if (!defined)
       for (auto *symbol : variants)
         if (auto f = dyn_cast<SharedFunctionSymbol>(symbol)) {

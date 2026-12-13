@@ -289,6 +289,15 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     // -pie and -shared.
     if (!IsPIE && !IsShared && !IsRelocatable)
       CmdArgs.push_back("--table-base=3");
+    // This is a Firebox Linux link (firebox#J38): wasm-ld resolves a symbol's
+    // definitions of different signatures as ELF does, a strong one over a
+    // weak one, and in a program link resolves `main` and the start file's
+    // __main_argc_argv as Linux resolves its one `main`. On every link,
+    // -shared and -r included; wasm-ld limits the main rules to programs. The
+    // start file's mark (__fbx_linux_crt1) tells wasm-ld the same where no
+    // driver runs it, but a sysroot's start files and this driver ship on
+    // different clocks, so the driver says it too.
+    CmdArgs.push_back("--firebox-linux");
     if (Args.hasArg(options::OPT_rdynamic) && !IsShared)
       CmdArgs.push_back("--export-dynamic");
     // A Linux DSO's undefined symbols are the loader's to resolve: ld.so

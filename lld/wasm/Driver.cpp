@@ -2136,6 +2136,11 @@ static std::vector<WrappedSymbol> addWrappedSymbols(opt::InputArgList &args) {
       continue;
 
     Symbol *sym = symtab->find(name);
+    // FIREBOX PATCH (firebox#J38): a program's main may be defined only as
+    // __main_argc_argv (a C main(int, char **)); `main` is then made an
+    // adapter to it (SymbolTable::adaptProgramMain), which __real_main is.
+    if (!sym && name == "main" && ctx.arg.programMain)
+      sym = addUndefined("main");
     if (!sym)
       continue;
 
@@ -2616,6 +2621,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   readConfigs(args);
   setConfigs();
+  // FIREBOX PATCH (firebox#J38): see Config::fireboxLinux.
+  ctx.arg.fireboxLinux = args.hasArg(OPT_firebox_linux) || ctx.arg.gnuDialect;
 
   // The behavior of -v or --version is a bit strange, but this is
   // needed for compatibility with GNU linkers.
@@ -2782,6 +2789,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   linkRecord.ltoOutputs.insert(ltoOutputs.begin(), ltoOutputs.end());
   if (errorCount())
     return;
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::redemoteProgramMain.
+  if (programMain)
+    symtab->redemoteProgramMain();
 
   // The LTO process can generate new undefined symbols, specifically libcall
   // functions.  Because those symbols might be declared in a stub library we
@@ -2820,6 +2830,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Apply symbol renames for -wrap.
   if (!wrapped.empty())
     wrapSymbols(wrapped);
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::wrapProgramMain.
+  if (programMain)
+    for (const WrappedSymbol &w : wrapped)
+      if (w.sym->getName() == "main")
+        symtab->wrapProgramMain(w.wrap);
+  if (errorCount())
+    return;
 
   // FIREBOX PATCH (firebox#4AK): what the output exports, before the
   // exports become GC roots (markLive).

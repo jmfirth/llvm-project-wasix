@@ -26,6 +26,14 @@
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/charmain.s -o %t/charmain.o
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/caller.s -o %t/caller.o
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/weakvoid.s -o %t/weakvoid.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wrapmain.s -o %t/wrapmain.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/datamain.s -o %t/datamain.o
+# RUN: llc -filetype=obj %t/rthunk.ll -o %t/rthunk.o
+# RUN: llc -filetype=obj %t/voidmv.ll -o %t/voidmv.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/startmv.s -o %t/startmv.o
+# RUN: opt -module-summary %t/thinweak.ll -o %t/thinweak.thin.bc
+# RUN: opt -module-summary %t/thinargv.ll -o %t/thinargv.thin.bc
+# RUN: opt -module-summary %t/thinusev.ll -o %t/thinusev.thin.bc
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/archmain.s -o %t/archmain.o
 # RUN: rm -f %t/libmain.a %t/libargv.a
 # RUN: llvm-ar rc %t/libmain.a %t/archmain.o
@@ -89,11 +97,12 @@
 
 ## Two weak mains in different files: the first linked is the program's, in
 ## either order, as on Linux. Linked first, the thunk's file defines both
-## names and nothing is adapted; linked second, its __main_argc_argv gives way
-## to an adapter that calls the weak foreign main (i32.const 44).
+## names and nothing is adapted: its thunk calls its weak main (i32.const
+## 98); linked second, its __main_argc_argv gives way to an adapter that
+## calls the weak foreign main (i32.const 44).
 # RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/weakthunk.o %t/weakforeign.o -o %t/ww.wasm
 # RUN: obj2yaml %t/ww.wasm | FileCheck %s --check-prefix=WEAKFIRST
-# WEAKFIRST: Body: 41E3000B
+# WEAKFIRST: Body: 41E2000B
 # WEAKFIRST-NOT: main_adapter
 # RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/weakforeign.o %t/weakthunk.o -o %t/ww2.wasm
 # RUN: obj2yaml %t/ww2.wasm | FileCheck %s --check-prefixes=FORWARD,NOWEAK
@@ -173,6 +182,74 @@
 # RUN: wasm-ld %t/start.o %t/libcharmain.a %t/libargv.a -o %t/arar.wasm
 # RUN: obj2yaml %t/arar.wasm | FileCheck %s --check-prefix=DROP
 
+## --firebox-linux, which the clang driver passes, makes a link a Firebox
+## Linux one without the start file's mark (a sysroot older than the mark).
+# RUN: wasm-ld --firebox-linux %t/plainstart.o %t/foreign.o -o %t/flag.wasm
+# RUN: obj2yaml %t/flag.wasm | FileCheck %s --check-prefix=FORWARD
+# RUN: wasm-ld --firebox-linux -r %t/plainstart.o %t/foreign.o -o %t/flagr.o
+# RUN: obj2yaml %t/flagr.o | FileCheck %s --check-prefix=NOSYNTH
+
+## All ThinLTO: the losing weak main(void), which the thunk TU aliases (as
+## __main_argc_argv.body and __main_void), survives ThinLTO, which keeps an
+## aliasee. It must not fill the `main` the strong main replaced: the call
+## through `int main(void)` reaches the strong main.
+# RUN: wasm-ld %t/start.o %t/thinweak.thin.bc %t/thinargv.thin.bc %t/thinusev.thin.bc --export=use_main -o %t/thin3.wasm
+# RUN: obj2yaml %t/thin3.wasm | FileCheck %s --check-prefix=BYNAME
+# RUN: wasm-ld %t/start.o %t/thinweak.thin.bc %t/thinargv.thin.bc %t/thinusev.thin.bc --export=use_main --lto-O0 -o %t/thin3o0.wasm
+# RUN: obj2yaml %t/thin3o0.wasm | FileCheck %s --check-prefix=BYNAME
+
+## A -r partial link can hold one TU's __main_argc_argv and another's
+## `main`. The weak main(void)'s thunk does not call the strong char main
+## that replaced its main, so the program's main is the strong one, as on
+## Linux; two strong mains in one -r output are a duplicate.
+# RUN: wasm-ld -r %t/rthunk.o %t/charmain.o -o %t/rtc.o
+# RUN: wasm-ld %t/start.o %t/rtc.o -o %t/rtc.wasm
+# RUN: obj2yaml %t/rtc.wasm | FileCheck %s --check-prefix=RDROP
+# RUN: wasm-ld -r %t/charmain.o %t/rthunk.o -o %t/rct.o
+# RUN: wasm-ld %t/start.o %t/rct.o -o %t/rct.wasm
+# RUN: obj2yaml %t/rct.wasm | FileCheck %s --check-prefix=RDROP
+# RDROP: Name: 'main_adapter:__main_argc_argv'
+# RUN: wasm-ld -r %t/argv.o %t/charmain.o -o %t/rac.o
+# RUN: not wasm-ld %t/start.o %t/rac.o -o %t/rac.wasm 2>&1 | FileCheck %s --check-prefix=DUP
+## A thunk in its own TU is not a duplicate of its main.
+# RUN: wasm-ld %t/start.o %t/rthunk.o -o %t/rthunk.wasm
+# RUN: obj2yaml %t/rthunk.wasm | FileCheck %s --check-prefix=NOSYNTH
+## Nor in the shape clang gave a main(void) before round 4, which objects
+## and archives it built still have: the body renamed __original_main, `main`
+## a wrapper calling it, and the thunk calling it through its local alias.
+# RUN: llc -filetype=obj %t/oldshape.ll -o %t/oldshape.o
+# RUN: obj2yaml %t/oldshape.o | FileCheck %s --check-prefix=OLDSHAPE
+# OLDSHAPE: Name: __original_main
+# RUN: wasm-ld %t/start.o %t/oldshape.o -o %t/oldshape.wasm
+# RUN: obj2yaml %t/oldshape.wasm | FileCheck %s --check-prefix=NOSYNTH
+
+## --wrap=main: the start file calls __wrap_main, and __real_main is the
+## program's main, whatever its shape: a C main(int, char **) (only
+## __main_argc_argv), a main with a thunk, a main with none.
+# RUN: wasm-ld %t/start.o %t/wrapmain.o %t/argv.o --wrap=main -o %t/wrapargv.wasm
+# RUN: obj2yaml %t/wrapargv.wasm | FileCheck %s --check-prefix=WRAP
+# RUN: wasm-ld %t/start.o %t/wrapmain.o %t/rthunk.o --wrap=main -o %t/wrapthunk.wasm
+# RUN: obj2yaml %t/wrapthunk.wasm | FileCheck %s --check-prefix=WRAP
+# RUN: wasm-ld %t/start.o %t/wrapmain.o %t/foreign.o --wrap=main -o %t/wrapforeign.wasm
+# RUN: obj2yaml %t/wrapforeign.wasm | FileCheck %s --check-prefix=WRAP
+# WRAP-DAG: Name: 'main_adapter:__wrap_main'
+# WRAP-DAG: Name: __wrap_main
+## A main(void) TU's own __main_void (an alias of its main) does not bypass
+## the wrap: the start file's __main_void bridge (i32.const 0 twice, then
+## the call) is kept and reaches __wrap_main.
+# RUN: wasm-ld %t/startmv.o %t/wrapmain.o %t/voidmv.o --wrap=main -o %t/wrapmv.wasm
+# RUN: obj2yaml %t/wrapmv.wasm | FileCheck %s --check-prefix=WRAP
+# RUN: obj2yaml %t/wrapmv.wasm | FileCheck %s --check-prefix=MVBRIDGE
+# MVBRIDGE: Body: 4100410010{{[0-9A-F]+}}0B
+# RUN: not wasm-ld %t/start.o %t/argv.o --wrap=main -o %t/wrapnone.wasm 2>&1 | FileCheck %s --check-prefix=WRAPNONE
+# WRAPNONE: error: undefined symbol: __wrap_main (the program's main, under --wrap=main)
+
+## A data `main` beside the program's main function is a duplicate main.
+# RUN: not wasm-ld %t/start.o %t/datamain.o %t/argv.o -o %t/datamain.wasm 2>&1 | FileCheck %s --check-prefix=DATADUP
+# DATADUP: error: duplicate symbol: main
+# DATADUP-NEXT: >>> defined in {{.*}}datamain.o
+# DATADUP-NEXT: >>> defined in {{.*}}argv.o
+
 #--- transform.sh
 #!/bin/sh
 exit 0
@@ -216,6 +293,7 @@ main:
   i32.const 43
   end_function
 #--- weakthunk.s
+## clang's thunk calls its own TU's main.
 .weak main
 main:
   .functype main (i32, i32) -> (i32)
@@ -224,7 +302,9 @@ main:
 .weak __main_argc_argv
 __main_argc_argv:
   .functype __main_argc_argv (i32, i32) -> (i32)
-  i32.const 99
+  local.get 0
+  local.get 1
+  call main
   end_function
 #--- weakvoid.s
 .weak main
@@ -235,7 +315,7 @@ main:
 .weak __main_argc_argv
 __main_argc_argv:
   .functype __main_argc_argv (i32, i32) -> (i32)
-  i32.const 99
+  call main
   end_function
 #--- envpmain.s
 .globl main
@@ -299,3 +379,102 @@ target triple = "wasm32-unknown-unknown"
 define signext i8 @main() {
   ret i8 7
 }
+#--- thinweak.ll
+target triple = "wasm32-unknown-linux-muslfirebox"
+@__main_argc_argv.body = internal alias i32 (), ptr @main
+@__main_void = weak hidden alias i32 (), ptr @main
+define weak i32 @main() {
+  ret i32 98
+}
+define weak i32 @__main_argc_argv(i32 %0, ptr %1) {
+  %r = call i32 @__main_argc_argv.body() #0
+  ret i32 %r
+}
+attributes #0 = { noinline }
+#--- thinargv.ll
+target triple = "wasm32-unknown-linux-muslfirebox"
+define i32 @__main_argc_argv(i32 %0, ptr %1) {
+  ret i32 7
+}
+#--- thinusev.ll
+target triple = "wasm32-unknown-linux-muslfirebox"
+declare i32 @main()
+define i32 @use_main() {
+  %r = call i32 @main()
+  ret i32 %r
+}
+#--- rthunk.ll
+target triple = "wasm32-unknown-linux-muslfirebox"
+@__main_argc_argv.body = internal alias i32 (), ptr @main
+define weak i32 @main() {
+  ret i32 98
+}
+define weak i32 @__main_argc_argv(i32 %0, ptr %1) {
+  %r = call i32 @__main_argc_argv.body() #0
+  ret i32 %r
+}
+attributes #0 = { noinline }
+#--- wrapmain.s
+.functype __real_main (i32, i32) -> (i32)
+.globl __wrap_main
+__wrap_main:
+  .functype __wrap_main (i32, i32) -> (i32)
+  local.get 0
+  local.get 1
+  call __real_main
+  i32.const 100
+  i32.add
+  end_function
+#--- datamain.s
+.globl main
+.section .data.main,"",@
+main:
+  .int32 3
+  .size main, 4
+#--- startmv.s
+## A start file as wasix-libc's: _start calls a weak __main_void bridge,
+## which calls __main_argc_argv.
+.functype __main_argc_argv (i32, i32) -> (i32)
+.functype __main_void () -> (i32)
+.globl _start
+_start:
+  .functype _start () -> ()
+  call __main_void
+  drop
+  end_function
+.weak __main_void
+__main_void:
+  .functype __main_void () -> (i32)
+  i32.const 0
+  i32.const 0
+  call __main_argc_argv
+  end_function
+.globl __fbx_linux_crt1
+.hidden __fbx_linux_crt1
+.section .rodata.__fbx_linux_crt1,"",@
+__fbx_linux_crt1:
+  .int8 1
+  .size __fbx_linux_crt1, 1
+#--- voidmv.ll
+target triple = "wasm32-unknown-linux-muslfirebox"
+@__main_argc_argv.body = internal alias i32 (), ptr @main
+@__main_void = hidden alias i32 (), ptr @main
+define i32 @main() {
+  ret i32 5
+}
+define i32 @__main_argc_argv(i32 %0, ptr %1) {
+  %r = call i32 @__main_argc_argv.body() #0
+  ret i32 %r
+}
+attributes #0 = { noinline }
+#--- oldshape.ll
+target triple = "wasm32-unknown-unknown"
+@__main_argc_argv.body = internal alias i32 (), ptr @main
+define i32 @main() {
+  ret i32 5
+}
+define i32 @__main_argc_argv(i32 %0, ptr %1) {
+  %r = call i32 @__main_argc_argv.body() #0
+  ret i32 %r
+}
+attributes #0 = { noinline }

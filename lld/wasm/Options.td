@@ -314,6 +314,11 @@ def why_extract: JJ<"why-extract=">, HelpText<"Print to a file about why archive
 // (The link recorder itself takes no flag: FIREBOX_LINK_RECORD_DIR,
 // FIREBOX_LINK_BUILD_ID and FIREBOX_LINK_RECORD_PACKAGE turn it on; see
 // finishLinkRecord.)
+// FIREBOX PATCH (firebox#J38): see Config::fireboxLinux. The clang driver
+// passes it on every Firebox Linux link, -shared and -r included.
+def firebox_linux: FF<"firebox-linux">, Flags<[HelpHidden]>,
+  HelpText<"This is a Firebox Linux link: resolve symbols as ELF does, and a program's main as Linux does">;
+
 def firebox_refuse_legacy_members: JJ<"firebox-refuse-legacy-members=">,
   Flags<[HelpHidden]>, MetaVarName<"<sysroot>">,
   HelpText<"Fail on an archive member from a legacy-family library directory">;

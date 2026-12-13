@@ -132,10 +132,13 @@ public:
   // name and Linux's (see the definitions). extractProgramMain and
   // reconcileProgramMain run before LTO, adaptProgramMain after it and before
   // handleSymbolVariants, and resolveProgramMain after that.
+  bool isFireboxLinuxLink();
   bool isProgramMainLink();
   void extractProgramMain();
   void reconcileProgramMain();
+  void redemoteProgramMain();
   void adaptProgramMain();
+  void wrapProgramMain(Symbol *wrapSym);
   void resolveProgramMain();
 
 private:
@@ -170,6 +173,7 @@ private:
   // FIREBOX PATCH (firebox#J38): see InputFile::linkOrder and
   // reconcileProgramMain.
   uint32_t nextLinkOrder = 0;
+  StringRef demotedMain; // FIREBOX PATCH (firebox#J38): reconcileProgramMain
 
   // FIREBOX PATCH (firebox#8ZY): see SignatureAdapter.
   llvm::SmallVector<SignatureAdapter, 0> adapters;

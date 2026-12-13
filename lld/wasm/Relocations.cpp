@@ -26,6 +26,17 @@ static bool requiresGOTAccess(const Symbol *sym) {
     return false;
   if (sym->isHidden() || sym->isLocal())
     return false;
+  // FIREBOX PATCH (firebox#RWZ r2): in a Firebox Linux link a host-only
+  // export is no dynamic symbol (llvm::wasm::isFireboxHostOnlyExport), so a
+  // module's reference to its own definition of one cannot be preempted and
+  // binds locally, as a reference to a hidden symbol does. Without this, a
+  // `-shared` module's `&__wasm_call_ctors` became a GOT.func import:
+  // the default entry is made default-visible so that it is exported, and
+  // the loader, which finds no such symbol, failed the dlopen.
+  // RETIRES with isFireboxHostOnlyExport (see llvm/BinaryFormat/Wasm.cpp).
+  if (sym->isDefined() && symtab->isFireboxLinuxLink() &&
+      llvm::wasm::isFireboxHostOnlyExport(sym->getName()))
+    return false;
   // With `-Bsymbolic` (or when building an executable) as don't need to use
   // the GOT for symbols that are defined within the current module.
   if (sym->isDefined() && (!ctx.arg.shared || ctx.arg.bsymbolic))

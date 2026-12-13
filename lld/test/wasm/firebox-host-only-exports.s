@@ -52,6 +52,22 @@
 # RUN: not wasm-ld --experimental-pic -shared %t/use.o %t/libc.musl-wasm32.so.1 -o %t/out2.so 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=UNDEF --implicit-check-not=error:
 
+## firebox#RWZ r2: a module's own host-only definition cannot be preempted, so
+## the address of a -shared module's __wasm_call_ctors (made default-visible as
+## the entry, and exported) binds locally, from code and from data, with no
+## GOT.func import the loader would find no symbol for. Another link imports
+## it from GOT.func as upstream does.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/ctors.s -o %t/ctors.o
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared %t/ctors.o -o %t/ctors.so
+# RUN: obj2yaml %t/ctors.so | FileCheck %s --check-prefix=CTORS
+# CTORS-NOT:  GOT.func
+# CTORS:      - Name:            __wasm_call_ctors
+# CTORS-NEXT:   Kind:            FUNCTION
+# RUN: wasm-ld --experimental-pic -shared %t/ctors.o -o %t/ctors-upstream.so
+# RUN: obj2yaml %t/ctors-upstream.so | FileCheck %s --check-prefix=CTORSUP
+# CTORSUP:      - Module:          GOT.func
+# CTORSUP-NEXT:   Field:           __wasm_call_ctors
+
 #--- lib.s
 .globl asyncify_get_state
 asyncify_get_state:
@@ -102,6 +118,21 @@ use:
   .functype use () -> (i32)
   call plain_fn
   end_function
+
+#--- ctors.s
+.functype __wasm_call_ctors () -> ()
+
+.globl get_ctors
+get_ctors:
+  .functype get_ctors () -> (i32)
+  global.get __wasm_call_ctors@GOT
+  end_function
+
+.section .data.ctors_ptr,"",@
+.globl ctors_ptr
+ctors_ptr:
+  .int32 __wasm_call_ctors
+  .size ctors_ptr, 4
 
 #--- own.s
 .functype asyncify_start_unwind (i32) -> ()

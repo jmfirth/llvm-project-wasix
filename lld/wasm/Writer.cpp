@@ -1652,6 +1652,12 @@ void Writer::createSignatureAdapters() {
           writeU8(os, WASM_OPCODE_LOCAL_GET, "local.get");
           writeUleb128(os, i, "local index");
           writeConvert(os, from.Params[i], to.Params[i]);
+        } else if (i == 2 && i >= from.Params.size() && a.envp) {
+          // FIREBOX PATCH (firebox#J38): a program's main's envp, which the
+          // caller does not pass (SymbolTable::envpProvider).
+          writeU8(os, WASM_OPCODE_CALL, "CALL");
+          writeUleb128(os, a.envp->getFunctionIndex(), "function index");
+          writeConvert(os, a.envp->signature->Returns[0], to.Params[i]);
         } else {
           writeZero(os, to.Params[i]);
         }

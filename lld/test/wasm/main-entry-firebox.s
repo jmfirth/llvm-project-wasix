@@ -360,6 +360,95 @@
 # SOUPARGV-NOT: - Name: main{{$}}
 # SOUPARGV: Type: CODE
 
+## A library's own references to `main` keep its definition: &main is not a
+## GOT.func import the loader would fill from the exported `main`, an
+## adapter of another type.
+# RUN: llc -filetype=obj -relocation-model=pic %t/soptr.ll -o %t/soptr.o
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared %t/soptr.o -o %t/soptr.so
+# RUN: obj2yaml %t/soptr.so | FileCheck %s --check-prefix=SOPTR
+# RUN: obj2yaml %t/soptr.so | FileCheck %s --check-prefix=SOMAIN
+# SOPTR:     Type: IMPORT
+# SOPTR-NOT: Field: main
+# SOPTR:     Type: FUNCTION
+## So do those of one whose main is a C main(int, char **), defining only
+## __main_argc_argv, and which calls main through another prototype; its
+## `main` is exported all the same.
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared %t/soargv.o %t/refv.o -o %t/soargvref.so
+# RUN: obj2yaml %t/soargvref.so | FileCheck %s --check-prefix=SOPTR
+# RUN: obj2yaml %t/soargvref.so | FileCheck %s --check-prefix=SOMAIN
+
+## A -r link resolves `main` as ELF -r does: of two weak mains the first
+## prevails, and the output carries it alone.
+# RUN: llc -filetype=obj %t/rwa.ll -o %t/rwa.o
+# RUN: llc -filetype=obj %t/rwv.ll -o %t/rwv.o
+# RUN: wasm-ld -r --firebox-linux %t/rwa.o %t/rwv.o -o %t/rwawv.o
+# RUN: wasm-ld %t/start.o %t/rwawv.o -o %t/rwawv.wasm
+# RUN: obj2yaml %t/rwawv.wasm | FileCheck %s --check-prefix=RWA
+# RUN: wasm-ld -r --firebox-linux %t/rwv.o %t/rwa.o -o %t/rwvwa.o
+# RUN: wasm-ld %t/start.o %t/rwvwa.o -o %t/rwvwa.wasm
+# RUN: obj2yaml %t/rwvwa.wasm | FileCheck %s --check-prefix=RWV
+## A -r output made without the Firebox Linux signal still holds both; the
+## final link takes the one defined first, as the -r link would have.
+# RUN: wasm-ld -r %t/rwa.o %t/rwv.o -o %t/rwawvplain.o
+# RUN: wasm-ld %t/start.o %t/rwawvplain.o -o %t/rwawvplain.wasm
+# RUN: obj2yaml %t/rwawvplain.wasm | FileCheck %s --check-prefix=RWA
+# RUN: wasm-ld -r %t/rwv.o %t/rwa.o -o %t/rwvwaplain.o
+# RUN: wasm-ld %t/start.o %t/rwvwaplain.o -o %t/rwvwaplain.wasm
+# RUN: obj2yaml %t/rwvwaplain.wasm | FileCheck %s --check-prefix=RWV
+# RUN: llvm-as %t/rwa.ll -o %t/rwa.bc
+# RUN: llvm-as %t/rwv.ll -o %t/rwv.bc
+# RUN: wasm-ld -r --firebox-linux %t/rwa.bc %t/rwv.bc -o %t/rwawvlto.o
+# RUN: wasm-ld %t/start.o %t/rwawvlto.o -o %t/rwawvlto.wasm
+# RUN: obj2yaml %t/rwawvlto.wasm | FileCheck %s --check-prefix=RWA
+# RWA-NOT: Body: 41E2000B
+# RWA:     Body: 41E1000B
+# RWA-NOT: Body: 41E2000B
+# RWV-NOT: Body: 41E1000B
+# RWV:     Body: 41E2000B
+# RWV-NOT: Body: 41E1000B
+
+## A __wrap_main that takes envp gets environ, from libc's accessor, as the
+## start file passes the program's main; a link with no libc passes zero.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wrape.s -o %t/wrape.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/getenv.s -o %t/getenv.o
+# RUN: rm -f %t/libgetenv.a && llvm-ar rc %t/libgetenv.a %t/getenv.o
+# RUN: wasm-ld %t/start.o %t/wrape.o %t/argv.o %t/libgetenv.a --wrap=main --export=__wrap_main --export=__wasilibc_get_environ -o %t/wrape.wasm
+# RUN: obj2yaml %t/wrape.wasm | FileCheck %s --check-prefix=WRAPENVP
+# WRAPENVP:      - Name: __wrap_main
+# WRAPENVP-NEXT:   Kind: FUNCTION
+# WRAPENVP-NEXT:   Index: [[#WEIDX:]]
+# WRAPENVP:      - Name: __wasilibc_get_environ
+# WRAPENVP-NEXT:   Kind: FUNCTION
+# WRAPENVP-NEXT:   Index: [[#GEIDX:]]
+# WRAPENVP:      Body: 2000200110[[#%.2X,GEIDX]]10[[#%.2X,WEIDX]]0B
+# WRAPENVP:      Name: 'main_adapter:__main_argc_argv'
+# RUN: wasm-ld %t/start.o %t/wrape.o %t/argv.o --wrap=main --export=__wrap_main -o %t/wrapez.wasm
+# RUN: obj2yaml %t/wrapez.wasm | FileCheck %s --check-prefix=WRAPENVPZ
+# WRAPENVPZ: Body: 20002001410010{{[0-9A-F]+}}0B
+
+## --wrap=main in a shared library binds each reference by its signature: a
+## call to main(void) reaches __wrap_main(int, char **) through an adapter.
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared %t/voidmvpic.o %t/wrapmain.o %t/refv.o --wrap=main -o %t/sowrap.so
+# RUN: obj2yaml %t/sowrap.so | FileCheck %s --check-prefix=SOWRAP
+# SOWRAP:      - Name: __wrap_main
+# SOWRAP-NEXT:   Kind: FUNCTION
+# SOWRAP-NEXT:   Index: [[#SWIDX:]]
+# SOWRAP:      Body: 4100410010[[#%.2X,SWIDX]]0B
+
+## So does --wrap of any other name, whose __wrap_ and __real_ references
+## would otherwise call a function of another type.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wrapfoo.s -o %t/wrapfoo.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/foo.s -o %t/foo.o
+# RUN: wasm-ld %t/start.o %t/argv.o %t/wrapfoo.o %t/foo.o --wrap=foo --export=call_foo -o %t/wrapfoo.wasm
+# RUN: obj2yaml %t/wrapfoo.wasm | FileCheck %s --check-prefix=WRAPFOO
+# WRAPFOO-DAG: Name: 'signature_adapter:foo'
+# WRAPFOO-DAG: Name: 'signature_adapter:__real_foo'
+
+## __main_argc_argv is not wrapped: it names the program's main, which
+## --wrap=main wraps.
+# RUN: wasm-ld %t/start.o %t/argv.o --wrap=__main_argc_argv -o %t/wrapmac.wasm 2>&1 | FileCheck %s --check-prefix=WRAPMAC
+# WRAPMAC: warning: --wrap=__main_argc_argv ignored
+
 ## A data `main` beside the program's main function is a duplicate main.
 # RUN: not wasm-ld %t/start.o %t/datamain.o %t/argv.o -o %t/datamain.wasm 2>&1 | FileCheck %s --check-prefix=DATADUP
 # DATADUP: error: duplicate symbol: main
@@ -668,4 +757,72 @@ define i32 @main() {
 __main_argc_argv:
   .functype __main_argc_argv (i32, i32) -> (i32)
   i32.const 97
+  end_function
+#--- soptr.ll
+target triple = "wasm32-unknown-linux-muslfirebox"
+@__main_argc_argv.body = internal alias i32 (), ptr @main
+define i32 @main() {
+  ret i32 11
+}
+define i32 @__main_argc_argv(i32 %0, ptr %1) {
+  %r = call i32 @__main_argc_argv.body() #0
+  ret i32 %r
+}
+define ptr @so_main_addr() {
+  ret ptr @main
+}
+attributes #0 = { noinline }
+#--- rwa.ll
+target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
+target triple = "wasm32-unknown-linux-muslfirebox"
+define weak i32 @__main_argc_argv(i32 %c, ptr %v) {
+  ret i32 97
+}
+#--- rwv.ll
+target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
+target triple = "wasm32-unknown-linux-muslfirebox"
+@__main_argc_argv.body = internal alias i32 (), ptr @main
+define weak i32 @main() {
+  ret i32 98
+}
+define weak i32 @__main_argc_argv(i32 %0, ptr %1) {
+  %r = call i32 @__main_argc_argv.body() #0
+  ret i32 %r
+}
+attributes #0 = { noinline }
+#--- wrape.s
+.functype __real_main (i32, i32, i32) -> (i32)
+.globl __wrap_main
+__wrap_main:
+  .functype __wrap_main (i32, i32, i32) -> (i32)
+  local.get 0
+  local.get 1
+  local.get 2
+  call __real_main
+  end_function
+#--- getenv.s
+.globl __wasilibc_get_environ
+__wasilibc_get_environ:
+  .functype __wasilibc_get_environ () -> (i32)
+  i32.const 77
+  end_function
+#--- wrapfoo.s
+.functype foo () -> (i32)
+.functype __real_foo (i32) -> (i32)
+.globl __wrap_foo
+__wrap_foo:
+  .functype __wrap_foo (i32) -> (i32)
+  local.get 0
+  call __real_foo
+  end_function
+.globl call_foo
+call_foo:
+  .functype call_foo () -> (i32)
+  call foo
+  end_function
+#--- foo.s
+.globl foo
+foo:
+  .functype foo () -> (i32)
+  i32.const 5
   end_function

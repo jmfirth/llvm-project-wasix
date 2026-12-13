@@ -66,6 +66,10 @@ void MarkLive::enqueue(Symbol *sym) {
   // synthetic body has no relocation to say so.
   if (Symbol *target = symtab->getSignatureAdapterTarget(sym))
     enqueue(target);
+  // FIREBOX PATCH (firebox#J38): and an adapter to a program's main may call
+  // libc for envp (SymbolTable::envpProvider).
+  if (Symbol *envp = symtab->getSignatureAdapterEnvp(sym))
+    enqueue(envp);
 
   if (markImplicitDeps) {
     if (auto obj = dyn_cast<ObjFile>(file)) {

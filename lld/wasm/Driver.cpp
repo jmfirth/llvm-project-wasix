@@ -2135,14 +2135,29 @@ static std::vector<WrappedSymbol> addWrappedSymbols(opt::InputArgList &args) {
     if (!seen.insert(name).second)
       continue;
 
+    // FIREBOX PATCH (firebox#J38): __main_argc_argv is the name the family
+    // gives the program's main, not one Linux has; --wrap=main wraps it
+    // (SymbolTable::wrapProgramMain), and wrapping it as a name of its own
+    // would reach main around __wrap_main, or wrap it twice.
+    if (name == "__main_argc_argv" && symtab->isFireboxLinuxLink()) {
+      warn("--wrap=__main_argc_argv ignored: it names the program's main, "
+           "which --wrap=main wraps");
+      continue;
+    }
     Symbol *sym = symtab->find(name);
     // FIREBOX PATCH (firebox#J38): a program's main may be defined only as
     // __main_argc_argv (a C main(int, char **)), or not at all; the name is
     // wrapped all the same, in a -r link too, so __real_main becomes a
     // reference to `main` as on ELF. In a program link
-    // SymbolTable::wrapProgramMain binds the references to main's names.
-    if (!sym && name == "main" && symtab->isFireboxLinuxLink())
-      sym = addUndefined("main");
+    // SymbolTable::wrapProgramMain binds the references to main's names, and
+    // its __wrap_main may take envp, which the adapters get from libc
+    // (SymbolTable::extractEnvpProvider).
+    if (name == "main" && symtab->isFireboxLinuxLink()) {
+      if (!sym)
+        sym = addUndefined("main");
+      if (!ctx.arg.relocatable)
+        symtab->extractEnvpProvider();
+    }
     if (!sym)
       continue;
 
@@ -2712,13 +2727,16 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   }
 
   // FIREBOX PATCH (firebox#J38): see SymbolTable::extractProgramMain and
-  // reconcileProgramMain. Before LTO, which must see which definitions of
-  // `main` and __main_argc_argv prevail.
+  // reconcileProgramMain, which a Firebox Linux -r link runs too. Before LTO,
+  // which must see which definitions of `main` and __main_argc_argv prevail.
   bool programMain = ctx.arg.programMain;
-  if (programMain) {
+  bool fireboxLinux = symtab->isFireboxLinuxLink();
+  bool reconcileMain =
+      programMain || (ctx.arg.relocatable && fireboxLinux);
+  if (programMain)
     symtab->extractProgramMain();
+  if (reconcileMain)
     symtab->reconcileProgramMain();
-  }
 
   // If the user code defines a `__wasm_call_dtors` function, remember it so
   // that we can call it from the command export wrappers. Unlike
@@ -2792,7 +2810,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   if (errorCount())
     return;
   // FIREBOX PATCH (firebox#J38): see SymbolTable::redemoteProgramMain.
-  if (programMain)
+  if (reconcileMain)
     symtab->redemoteProgramMain();
 
   // The LTO process can generate new undefined symbols, specifically libcall
@@ -2836,11 +2854,16 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Apply symbol renames for -wrap.
   if (!wrapped.empty())
     wrapSymbols(wrapped);
-  // FIREBOX PATCH (firebox#J38): see SymbolTable::wrapProgramMain.
-  if (programMain || (ctx.arg.relocatable && symtab->isFireboxLinuxLink()))
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::wrapProgramMain and
+  // bindWrappedReferences.
+  if (fireboxLinux) {
     for (const WrappedSymbol &w : wrapped)
       if (w.sym->getName() == "main")
         symtab->wrapProgramMain(w.wrap);
+    if (!ctx.arg.relocatable)
+      for (const WrappedSymbol &w : wrapped)
+        symtab->bindWrappedReferences(w.sym, w.wrap);
+  }
   if (errorCount())
     return;
 

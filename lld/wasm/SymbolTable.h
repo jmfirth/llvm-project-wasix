@@ -120,10 +120,17 @@ public:
   struct SignatureAdapter {
     DefinedFunction *adapter;
     FunctionSymbol *target;
+    // FIREBOX PATCH (firebox#J38): for an adapter to a program's main that
+    // takes envp the caller does not pass, the function whose result it
+    // passes instead (see envpProvider).
+    FunctionSymbol *envp = nullptr;
   };
   ArrayRef<SignatureAdapter> signatureAdapters() const { return adapters; }
   Symbol *getSignatureAdapterTarget(const Symbol *sym) const {
     return adapterTargets.lookup(sym);
+  }
+  Symbol *getSignatureAdapterEnvp(const Symbol *sym) const {
+    return adapterEnvp.lookup(sym);
   }
   void handleWeakUndefines();
   DefinedFunction *createUndefinedStub(const WasmSignature &sig);
@@ -141,6 +148,8 @@ public:
   void exportModuleMain();
   void adaptProgramMain();
   void wrapProgramMain(Symbol *wrapSym);
+  void bindWrappedReferences(Symbol *sym, Symbol *wrap);
+  void extractEnvpProvider();
   void resolveProgramMain();
 
 private:
@@ -155,6 +164,12 @@ private:
   void replaceWithAdapter(Symbol *sym, FunctionSymbol *target,
                           StringRef debugName);
   void replaceWithEntryAdapter(FunctionSymbol *sym, FunctionSymbol *target);
+  Symbol *bindBySignature(FunctionSymbol *target, const WasmSignature &sig,
+                          StringRef name, bool programMain);
+  FunctionSymbol *envpProvider(const WasmSignature &from,
+                               const WasmSignature &to);
+  void addAdapter(DefinedFunction *adapter, FunctionSymbol *target,
+                  bool programMain);
   DefinedFunction *prevailingFunction(StringRef name);
   void demoteFunction(StringRef name);
 
@@ -181,6 +196,15 @@ private:
   // FIREBOX PATCH (firebox#8ZY): see SignatureAdapter.
   llvm::SmallVector<SignatureAdapter, 0> adapters;
   llvm::DenseMap<const Symbol *, FunctionSymbol *> adapterTargets;
+  // FIREBOX PATCH (firebox#J38): see SignatureAdapter::envp and
+  // bindBySignature.
+  llvm::DenseMap<const Symbol *, FunctionSymbol *> adapterEnvp;
+  struct BoundReference {
+    FunctionSymbol *target;
+    const WasmSignature *sig;
+    Symbol *adapter;
+  };
+  llvm::SmallVector<BoundReference, 0> boundReferences;
 
   // FIREBOX PATCH (firebox#7JX): see addSharedReference. Each name, with the
   // first shared library that references it non-weakly (for --why-extract),

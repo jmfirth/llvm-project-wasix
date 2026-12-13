@@ -1364,23 +1364,107 @@ static SmallVector<DefinedFunction *, 4> directCallees(ObjFile *obj,
   return callees;
 }
 
-// Whether `entry` is the thunk clang emits beside `main` in main's own TU
-// (CodeGenModule::EmitMainVoidAlias): then the two are one main. The thunk has
-// main's binding and visibility, and calls main through a symbol local to the
-// TU, __main_argc_argv.body, in a call that is never inlined. One file is one
-// TU unless it is the output of a -r partial link (or, for bitcode, of
-// llvm-link), which can hold one TU's __main_argc_argv and another's `main`,
-// so a compiled object is asked for that call: a local symbol is only ever its
-// own TU's, so a call through one to main's function proves the two are one
-// TU's. clang before firebox#J38 round 4 gave a main(void) another shape,
-// still found in objects and archives it built: WebAssemblyFixFunctionBitcasts
+// Whether the compiled object `obj`'s `entry` (__main_argc_argv) is the thunk
+// clang emits beside `main` in main's own TU (CodeGenModule::EmitMainVoidAlias).
+// One file is one TU unless it is the output of a -r partial link (or, for
+// bitcode, of llvm-link), which can hold one TU's __main_argc_argv and
+// another's `main`, so the object is asked for evidence that ties the two
+// together, whatever the optimiser made of the thunk (firebox#MFJ):
+// - the thunk calls main's function directly, through a symbol local to the
+//   TU (__main_argc_argv.body, as clang emits it) or through `main` itself (the
+//   optimiser resolves the local alias once main cannot be interposed: hidden
+//   or protected visibility, a non-PIC compile, LTO). A local symbol is only
+//   ever its own TU's; and a C main(int, char **) of another TU never names
+//   `main`, which in C is its own name, __main_argc_argv;
+// - or the TU's local alias __main_argc_argv.body, which clang keeps in
+//   llvm.compiler.used, names main's function, and the thunk is strong. The
+//   optimiser deletes the thunk's call when main has no effects and its
+//   result is known (`void main(void) {}`; `int main(void) { return 0; }`
+//   under LTO), and then only the alias is left. A strong thunk is its TU's
+//   strong main, so a -r link holding it holds no other strong
+//   __main_argc_argv (the -r link would have refused the duplicate): the one
+//   that prevails is it. Weak ones could be another TU's, which ELF -r keeps
+//   by order; a weak main can be interposed, so the optimiser never resolves
+//   the thunk's call to it, which the first rule finds.
+// clang before firebox#J38 round 4 gave a main(void) another shape, still
+// found in objects and archives it built: WebAssemblyFixFunctionBitcasts
 // renamed the body __original_main and made `main` a wrapper calling it, and
 // the thunk's local alias names __original_main's function; that shape is
 // accepted by those names only. Anything else takes the two-file path, where
-// two strong mains are a duplicate, so a thunk that does not call its main is
-// not told apart from a C main(int, char **) of another TU and the failure is
-// the loud one. A bitcode module cannot be asked before LTO; its call is
-// checked in the LTO output (checkProgramMainThunk).
+// two strong mains are a duplicate, so a thunk tied to its main by none of
+// these is not told apart from a C main(int, char **) of another TU and the
+// failure is the loud one.
+static bool thunkOfMain(ObjFile *obj, DefinedFunction *entry,
+                        DefinedFunction *main) {
+  if (entry->function == main->function)
+    return true;
+  for (DefinedFunction *callee : directCallees(obj, entry->function)) {
+    if (callee != main && !callee->isLocal())
+      continue;
+    if (callee->function == main->function)
+      return true;
+    for (DefinedFunction *mainCallee : directCallees(obj, main->function))
+      if (mainCallee->getName() == "__original_main" &&
+          mainCallee->function == callee->function)
+        return true;
+  }
+  if (entry->isWeak())
+    return false;
+  // A full LTO link of several modules gives a clashing local name a suffix.
+  for (Symbol *sym : obj->getSymbols())
+    if (auto *alias = dyn_cast_or_null<DefinedFunction>(sym))
+      if (alias->isLocal() && alias->function == main->function &&
+          (alias->getName() == "__main_argc_argv.body" ||
+           alias->getName().starts_with("__main_argc_argv.body.")))
+        return true;
+  return false;
+}
+
+// Before --wrap=main renames the references to `main`: the program's thunk
+// calls its main's function, whatever its call names. Where the optimiser
+// resolved the local alias the call names `main` itself, and the rename would
+// make the thunk, which is main as the start file calls it (and as
+// __real_main reaches it), call __wrap_main again. Such a call is bound to
+// main's function through a local symbol of its own, as the alias bound it
+// (firebox#MFJ). A -r link keeps ELF -r's renaming and leaves the thunk's
+// file to the final link.
+void SymbolTable::bindThunkCallToMain() {
+  if (ctx.arg.relocatable)
+    return;
+  auto *entry = dyn_cast_or_null<DefinedFunction>(find("__main_argc_argv"));
+  auto *main = dyn_cast_or_null<DefinedFunction>(find("main"));
+  if (!entry || !main || entry->getFile() != main->getFile() ||
+      !entry->function || !main->function ||
+      entry->function == main->function)
+    return;
+  auto *obj = dyn_cast<ObjFile>(entry->getFile());
+  if (!obj || !thunkOfMain(obj, entry, main))
+    return;
+  ArrayRef<WasmRelocation> rels = entry->function->getRelocations();
+  std::vector<WasmRelocation> *copy = nullptr;
+  uint32_t slot = UINT32_MAX;
+  for (size_t i = 0, e = rels.size(); i != e; ++i) {
+    if (rels[i].Type != R_WASM_FUNCTION_INDEX_LEB ||
+        obj->getSymbol(rels[i]) != main)
+      continue;
+    if (slot == UINT32_MAX)
+      slot = obj->addSymbolSlot(make<DefinedFunction>(
+          "__main_argc_argv.body",
+          WASM_SYMBOL_BINDING_LOCAL | WASM_SYMBOL_VISIBILITY_HIDDEN, obj,
+          main->function));
+    if (!copy)
+      copy = make<std::vector<WasmRelocation>>(rels.begin(), rels.end());
+    (*copy)[i].Index = slot;
+  }
+  if (copy)
+    entry->function->setRelocations(*copy);
+}
+
+// Whether `entry` is the thunk clang emits beside `main` in main's own TU: then
+// the two are one main. The thunk has main's binding and visibility. A
+// compiled object is asked for the evidence (thunkOfMain); a bitcode module
+// cannot be asked before LTO, and is asked in the LTO output
+// (checkProgramMainThunk).
 static bool isOwnThunk(DefinedFunction *entry, DefinedFunction *main) {
   if (entry->getFile() != main->getFile() ||
       entry->isWeak() != main->isWeak() ||
@@ -1391,19 +1475,7 @@ static bool isOwnThunk(DefinedFunction *entry, DefinedFunction *main) {
     return true;
   if (!entry->function || !main->function)
     return false;
-  if (entry->function == main->function)
-    return true;
-  for (DefinedFunction *callee : directCallees(obj, entry->function)) {
-    if (!callee->isLocal())
-      continue;
-    if (callee->function == main->function)
-      return true;
-    for (DefinedFunction *mainCallee : directCallees(obj, main->function))
-      if (mainCallee->getName() == "__original_main" &&
-          mainCallee->function == callee->function)
-        return true;
-  }
-  return false;
+  return thunkOfMain(obj, entry, main);
 }
 
 void SymbolTable::reconcileProgramMain() {
@@ -1544,11 +1616,12 @@ void SymbolTable::dropDemotedVariants(StringRef name) {
 }
 
 // After LTO: a bitcode file whose __main_argc_argv and `main` were taken for
-// one TU's thunk and main (isOwnThunk) is asked for the thunk's call in the
-// LTO output, where the thunk still calls main's function (the call is never
-// inlined) but may name it by `main`, the alias having been resolved. Two
-// mains that llvm-link put in one module fail here instead, as a duplicate.
-// reconcileProgramMain kept `main` through LTO for this.
+// one TU's thunk and main (isOwnThunk) is asked for the same evidence in the
+// LTO output (thunkOfMain): the thunk's call to main's function, which LTO
+// names by `main` once it resolves the alias, or, where LTO deleted the call,
+// the alias itself. Two mains that llvm-link put in one module fail here
+// instead, as a duplicate. reconcileProgramMain kept `main` through LTO for
+// this.
 void SymbolTable::checkProgramMainThunk() {
   auto *entry = dyn_cast_or_null<DefinedFunction>(find("__main_argc_argv"));
   auto *main = dyn_cast_or_null<DefinedFunction>(find("main"));
@@ -1557,8 +1630,9 @@ void SymbolTable::checkProgramMainThunk() {
   auto *obj = dyn_cast_or_null<ObjFile>(entry->getFile());
   if (obj && entry->getFile() == main->getFile() && entry->function &&
       main->function) {
-    if (entry->function == main->function)
+    if (thunkOfMain(obj, entry, main))
       return;
+    // The LTO output is one object: a call to main's function by any name.
     for (DefinedFunction *callee : directCallees(obj, entry->function))
       if (callee->function == main->function)
         return;

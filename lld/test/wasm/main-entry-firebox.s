@@ -230,6 +230,58 @@
 # OLDSHAPE: Name: __original_main
 # RUN: wasm-ld %t/start.o %t/oldshape.o -o %t/oldshape.wasm
 # RUN: obj2yaml %t/oldshape.wasm | FileCheck %s --check-prefix=NOSYNTH
+## Nor once the optimiser has had the thunk (firebox#MFJ). Where main cannot
+## be interposed (hidden or protected, non-PIC, LTO) it resolves the local
+## alias and the thunk calls `main` itself, as clang of r14 left it in
+## objects already built; where main has no effects it deletes the call, and
+## clang's alias, kept in llvm.compiler.used, is what is left.
+# RUN: llc -filetype=obj %t/mfjcall.ll -o %t/mfjcall.o
+# RUN: wasm-ld %t/start.o %t/mfjcall.o -o %t/mfjcall.wasm
+# RUN: obj2yaml %t/mfjcall.wasm | FileCheck %s --check-prefix=NOSYNTH
+# RUN: llc -filetype=obj %t/mfjalias.ll -o %t/mfjalias.o
+# RUN: obj2yaml %t/mfjalias.o | FileCheck %s --check-prefix=MFJALIAS
+# MFJALIAS: Name: __main_argc_argv.body
+# RUN: wasm-ld %t/start.o %t/mfjalias.o -o %t/mfjalias.wasm
+# RUN: obj2yaml %t/mfjalias.wasm | FileCheck %s --check-prefix=NOSYNTH
+# RUN: llvm-as %t/mfjalias.ll -o %t/mfjalias.bc
+# RUN: wasm-ld %t/start.o %t/mfjalias.bc -o %t/mfjaliaslto.wasm
+# RUN: obj2yaml %t/mfjaliaslto.wasm | FileCheck %s --check-prefix=NOSYNTH
+# RUN: opt -module-summary %t/mfjalias.ll -o %t/mfjalias.thin.bc
+# RUN: wasm-ld %t/start.o %t/mfjalias.thin.bc -o %t/mfjaliasthin.wasm
+# RUN: obj2yaml %t/mfjaliasthin.wasm | FileCheck %s --check-prefix=NOSYNTH
+## Under --wrap=main the thunk's call to `main` itself still reaches main's
+## function: renamed to __wrap_main, it would call __wrap_main again from
+## __real_main, forever. In an object and under LTO.
+# RUN: wasm-ld %t/start.o %t/wrapmain.o %t/mfjcall.o --wrap=main -o %t/mfjwrap.wasm
+# RUN: llvm-objdump -d %t/mfjwrap.wasm | FileCheck %s --check-prefix=MFJWRAP
+# RUN: llvm-as %t/mfjcall.ll -o %t/mfjcall.bc
+# RUN: wasm-ld %t/start.o %t/wrapmain.o %t/mfjcall.bc --wrap=main -o %t/mfjwrapl.wasm
+# RUN: llvm-objdump -d %t/mfjwrapl.wasm | FileCheck %s --check-prefix=MFJWRAP
+# MFJWRAP: <_start>:
+# MFJWRAP: call 1
+# MFJWRAP: <__wrap_main>:
+# MFJWRAP: call 3
+# MFJWRAP: i32.const 97
+# MFJWRAP-NOT: call
+# MFJWRAP: call 2
+## Through a -r link too, which keeps the local alias.
+# RUN: wasm-ld -r %t/mfjalias.o -o %t/mfjaliasr.o
+# RUN: wasm-ld %t/start.o %t/mfjaliasr.o -o %t/mfjaliasr.wasm
+## A strong __main_argc_argv tied to its file's `main` by neither a call nor
+## the alias is no thunk of it: the shape of a -r link of a `main` no clang C
+## front end compiled and another TU's C main(int, char **) whose body calls
+## nothing. On Linux the -r link itself refuses the two mains.
+# RUN: llc -filetype=obj %t/mfjnone.ll -o %t/mfjnone.o
+# RUN: not wasm-ld %t/start.o %t/mfjnone.o -o %t/mfjnone.wasm 2>&1 | FileCheck %s --check-prefix=DUP
+# RUN: llvm-as %t/mfjnone.ll -o %t/mfjnone.bc
+# RUN: not wasm-ld %t/start.o %t/mfjnone.bc -o %t/mfjnonelto.wasm 2>&1 | FileCheck %s --check-prefix=DUP
+## The alias of a weak thunk is not enough: a weak __main_argc_argv in a -r
+## output may be another TU's, which ELF -r kept by order. A weak main is
+## never resolved under the thunk's call, so a weak thunk keeps its call.
+## Here the weak one linked first in the file, `main`, is the program's main.
+# RUN: llc -filetype=obj %t/mfjweak.ll -o %t/mfjweak.o
+# RUN: wasm-ld %t/start.o %t/mfjweak.o -o %t/mfjweak.wasm
+# RUN: obj2yaml %t/mfjweak.wasm | FileCheck %s --check-prefix=RDROP
 
 ## --wrap=main: the start file calls __wrap_main, and __real_main is the
 ## program's main, whatever its shape: a C main(int, char **) (only
@@ -1386,4 +1438,46 @@ target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20
 target triple = "wasm32-unknown-linux-muslfirebox"
 define ptr @__wasilibc_get_environ() {
   ret ptr inttoptr (i32 77 to ptr)
+}
+#--- mfjcall.ll
+target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
+target triple = "wasm32-unknown-linux-muslfirebox"
+define hidden i32 @main() {
+  ret i32 97
+}
+define hidden i32 @__main_argc_argv(i32 %0, ptr %1) {
+  %r = call i32 @main() #0
+  ret i32 %r
+}
+attributes #0 = { noinline }
+#--- mfjalias.ll
+target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
+target triple = "wasm32-unknown-linux-muslfirebox"
+@__main_argc_argv.body = internal alias void (), ptr @main
+@llvm.compiler.used = appending global [1 x ptr] [ptr @__main_argc_argv.body], section "llvm.metadata"
+define hidden void @main() {
+  ret void
+}
+define hidden i32 @__main_argc_argv(i32 %0, ptr %1) {
+  ret i32 0
+}
+#--- mfjnone.ll
+target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
+target triple = "wasm32-unknown-linux-muslfirebox"
+define i32 @main() {
+  ret i32 42
+}
+define i32 @__main_argc_argv(i32 %0, ptr %1) {
+  ret i32 %0
+}
+#--- mfjweak.ll
+target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
+target triple = "wasm32-unknown-linux-muslfirebox"
+@__main_argc_argv.body = internal alias i32 (), ptr @main
+@llvm.compiler.used = appending global [1 x ptr] [ptr @__main_argc_argv.body], section "llvm.metadata"
+define weak i32 @main() {
+  ret i32 42
+}
+define weak i32 @__main_argc_argv(i32 %0, ptr %1) {
+  ret i32 %0
 }

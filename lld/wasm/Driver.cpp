@@ -2874,6 +2874,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       return;
   }
 
+  // FIREBOX PATCH (firebox#MFJ): see SymbolTable::bindThunkCallToMain.
+  if (fireboxLinux)
+    for (const WrappedSymbol &w : wrapped)
+      if (w.name == "main")
+        symtab->bindThunkCallToMain();
+
   // Apply symbol renames for -wrap.
   if (!wrapped.empty())
     wrapSymbols(wrapped);

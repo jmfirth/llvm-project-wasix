@@ -145,6 +145,7 @@ public:
   void reconcileProgramMain();
   void redemoteProgramMain();
   void checkProgramMainThunk();
+  void bindThunkCallToMain(); // FIREBOX PATCH (firebox#MFJ)
   void exportModuleMain();
   void adaptProgramMain();
   void wrapProgramMain(Symbol *wrapSym);

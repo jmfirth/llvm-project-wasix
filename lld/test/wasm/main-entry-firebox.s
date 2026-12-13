@@ -628,6 +628,13 @@
 # RUN: not wasm-ld --firebox-linux --experimental-pic -shared %t/hb.o %t/libbar.so -o %t/hb.so 2>&1 | FileCheck %s --check-prefix=HIDSO
 # RUN: not wasm-ld --firebox-linux --experimental-pic -shared %t/hbc.o %t/libbar.so -o %t/hbc.so 2>&1 | FileCheck %s --check-prefix=HIDSO
 # HIDSO: relocation R_WASM_TABLE_INDEX_REL_SLEB is not supported against a symbol a shared library defines `bar`
+## Each module has its own __dso_handle, as ELF's linker defines one for
+## every output beside a shared library's: a hidden reference to it links.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/dsoh.s -o %t/dsoh.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/getdso.s -o %t/getdso.o
+# RUN: wasm-ld --experimental-pic -shared %t/dsoh.o -o %t/libdsoh.so
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared %t/getdso.o %t/libdsoh.so -o %t/getdso.so
+# RUN: wasm-ld --experimental-pic -shared %t/getdso.o %t/libdsoh.so -o %t/getdsoup.so
 
 ## -Bsymbolic-functions binds a Firebox Linux shared library's own calls to
 ## its weak function to it, and leaves its data interposable (GOT.mem), as
@@ -1173,6 +1180,22 @@ addr_hbc:
   drop
   global.get __table_base
   i32.const bar@TBREL
+  i32.add
+  end_function
+#--- dsoh.s
+.section .data.__dso_handle,"",@
+.globl __dso_handle
+__dso_handle:
+  .int32 0
+  .size __dso_handle, 4
+#--- getdso.s
+.hidden __dso_handle
+.globaltype __memory_base, i32, immutable
+.globl get_dso
+get_dso:
+  .functype get_dso () -> (i32)
+  global.get __memory_base
+  i32.const __dso_handle@MBREL
   i32.add
   end_function
 #--- wkdat.s

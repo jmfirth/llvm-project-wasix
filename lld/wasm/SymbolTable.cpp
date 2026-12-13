@@ -251,7 +251,12 @@ DefinedData *SymbolTable::addOptionalDataSymbol(StringRef name,
   Symbol *s = find(name);
   if (!s && (ctx.arg.exportAll || ctx.arg.exportedSymbols.count(name) != 0))
     s = insertName(name).first;
-  else if (!s || s->isDefined())
+  // FIREBOX PATCH (firebox#J38): a shared library's definition does not stop
+  // the module defining its own, as in ELF's linker (whose shared symbols are
+  // not defined ones): __dso_handle is each module's, and the object's hidden
+  // reference to it took libc.so's, whose address it cannot have
+  // (scanRelocations).
+  else if (!s || (s->isDefined() && !s->isShared()))
     return nullptr;
   LLVM_DEBUG(dbgs() << "addOptionalDataSymbol: " << name << "\n");
   auto *rtn = replaceSymbol<DefinedData>(

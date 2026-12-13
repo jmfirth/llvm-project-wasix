@@ -1890,6 +1890,15 @@ static bool getSymbolNamesFromObject(SymbolicFile &Obj,
         continue;
       if (WithoutAliases && (*SymFlagsOrErr & SymbolRef::SF_Indirect))
         continue;
+      // FIREBOX PATCH (firebox#RWZ): a wasm module's local symbol (a Firebox
+      // Linux module's host-only export, WasmObjectFile) is in its symbol
+      // table but not its dynamic one, as an ELF module's local symbol is in
+      // .symtab and not .dynsym; a linked wasm module has no other local
+      // symbol, so this changes no other module's nm -D.
+      // RETIRES with wasm::isFireboxHostOnlyExport.
+      if (DynamicSyms && isa<WasmObjectFile>(&Obj) &&
+          !(*SymFlagsOrErr & SymbolRef::SF_Global))
+        continue;
       // If a "-s segname sectname" option was specified and this is a Mach-O
       // file and this section appears in this file, Nsect will be non-zero then
       // see if this symbol is a symbol from that section and if not skip it.

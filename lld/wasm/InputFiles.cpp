@@ -501,6 +501,21 @@ void SharedFile::parse() {
       if (name == "__wasm_apply_data_relocs" || name == "__wasm_call_ctors" ||
           name.starts_with("__start_") || name.starts_with("__stop_"))
         continue;
+      // FIREBOX PATCH (firebox#RWZ): in a Firebox Linux link, none of a
+      // shared library's host-only exports (wasm::isFireboxHostOnlyExport:
+      // Asyncify's controls, the initializers wasm-ld synthesizes) is a
+      // symbol, so a program's reference to one is undefined, as the same
+      // program's is against an ELF libc.so. Before, an undefined
+      // asyncify_start_unwind bound to libc.so's, and the loader then drove
+      // libc's Asyncify state from the program. A local symbol (which
+      // WasmObjectFile makes of a Firebox Linux module's host-only export,
+      // and of nothing else in a shared library) is no dynamic symbol
+      // either. Other links keep upstream's list above.
+      // RETIRES with wasm::isFireboxHostOnlyExport.
+      if (wasmSym.isBindingLocal() ||
+          (symtab->isFireboxLinuxLink() &&
+           llvm::wasm::isFireboxHostOnlyExport(name)))
+        continue;
       uint32_t flags = wasmSym.Info.Flags;
       Symbol *s;
       LLVM_DEBUG(dbgs() << "shared symbol: " << name << "\n");

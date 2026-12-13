@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/BinaryFormat/Wasm.h"
+#include "llvm/ADT/STLExtras.h"
 
 llvm::StringRef llvm::wasm::toString(wasm::WasmSymbolType Type) {
   switch (Type) {
@@ -83,4 +84,42 @@ bool llvm::wasm::relocTypeHasAddend(uint32_t Type) {
   default:
     return false;
   }
+}
+
+// FIREBOX PATCH (firebox#RWZ): the exports a Firebox host calls on ONE
+// instance, which are therefore no dynamic symbol: the loader never binds an
+// import to one or returns one from dlsym, wasm-ld never lets a shared
+// library's satisfy a reference (SharedFile::parse), and nm and objdump show
+// a Firebox Linux module's as local (WasmObjectFile). Linux has no such
+// symbols: ld.so runs a module's relocations, TLS setup and constructors from
+// its dynamic section, and there is no Asyncify. Upstream wasm-ld already
+// treats two of them, __wasm_call_ctors and __wasm_apply_data_relocs, as
+// DSO-local in a shared library.
+//
+// The list is the host's: wasmer-types capability_names.rs
+// FBX_HOST_ONLY_EXPORTS, in the firebox wasmer fork, which records why each
+// name is in it (no linked module the tree ships imports one) and why its
+// neighbours are not (__wasi_init_tp, __wasm_call_dtors and the __tls_*
+// globals are imported across modules). The two are kept equal by hand.
+//
+// RETIRES when Binaryen and wasm-ld mark these exports as no symbol
+// themselves (for example, hidden visibility in dylink.0's export info, which
+// the loader already honours for dlsym), so that no consumer needs the names.
+bool llvm::wasm::isFireboxHostOnlyExport(llvm::StringRef Name) {
+  static constexpr llvm::StringLiteral HostOnly[] = {
+      // Binaryen Asyncify's controls, and the firebox fork's no-unwind count.
+      "asyncify_start_unwind", "asyncify_stop_unwind", "asyncify_start_rewind",
+      "asyncify_stop_rewind", "asyncify_get_state", "__fbx_asyncify_nounwind",
+      // The initializers wasm-ld synthesizes.
+      "__wasm_init_memory", "__wasm_apply_data_relocs",
+      "__wasm_apply_tls_relocs", "__wasm_call_ctors",
+      "__wasm_apply_global_relocs", "__wasm_init_tls",
+      // The rest of wasm-ld's bookkeeping, which a module linked with
+      // --export-all (the libc providers) exports too.
+      "__wasm_start", "__wasm_init_memory_flag", "__wasm_first_page_end"};
+  return llvm::is_contained(HostOnly, Name);
+}
+
+bool llvm::wasm::isFireboxLinuxProvider(llvm::StringRef Soname) {
+  return Soname == "libc.musl-wasm32.so.1" || Soname == "libc.musl-wasm64.so.1";
 }

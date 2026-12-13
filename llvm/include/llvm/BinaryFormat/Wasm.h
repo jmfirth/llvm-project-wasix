@@ -555,6 +555,16 @@ LLVM_ABI llvm::StringRef relocTypetoString(uint32_t type);
 LLVM_ABI llvm::StringRef sectionTypeToString(uint32_t type);
 LLVM_ABI bool relocTypeHasAddend(uint32_t type);
 
+// FIREBOX PATCH (firebox#RWZ): whether `name` is an export that is the
+// host's interface to one module instance and never a dynamic symbol of a
+// Firebox Linux module: Binaryen Asyncify's controls, the no-unwind count,
+// and the initializers wasm-ld synthesizes. See Wasm.cpp.
+LLVM_ABI bool isFireboxHostOnlyExport(llvm::StringRef name);
+
+// FIREBOX PATCH (firebox#RWZ): whether `soname` names the Firebox Linux
+// family's libc provider (libc.musl-wasm32.so.1 or libc.musl-wasm64.so.1).
+LLVM_ABI bool isFireboxLinuxProvider(llvm::StringRef soname);
+
 } // end namespace wasm
 } // end namespace llvm
 

@@ -2994,9 +2994,17 @@ void Dumper::printSymbolTable(StringRef ArchiveName, StringRef ArchitectureName,
   // what an ELF module's .dynsym holds (see WasmObjectFile).
   if (const auto *W = dyn_cast<WasmObjectFile>(&O))
     if (W->isSharedObject() && !W->isRelocatableObject()) {
-      for (auto I = O.symbol_begin(); I != O.symbol_end(); ++I)
+      for (auto I = O.symbol_begin(); I != O.symbol_end(); ++I) {
+        // FIREBOX PATCH (firebox#RWZ): a local symbol (a Firebox Linux
+        // module's host-only export, WasmObjectFile) is no dynamic symbol,
+        // as an ELF module's local symbol is not in .dynsym. A linked wasm
+        // module has no other local symbol.
+        // RETIRES with wasm::isFireboxHostOnlyExport.
+        if (W->getWasmSymbol(I->getRawDataRefImpl()).isBindingLocal())
+          continue;
         printSymbol(*I, {}, FileName, ArchiveName, ArchitectureName,
                     DumpDynamic);
+      }
       return;
     }
   if (!O.isELF()) {

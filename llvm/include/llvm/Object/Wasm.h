@@ -283,6 +283,7 @@ private:
   Error parseTargetFeaturesSection(ReadContext &Ctx);
   Error parseRelocSection(StringRef Name, ReadContext &Ctx);
   void addDylinkImportSymbols();
+  void markFireboxHostOnlyExportsLocal(); // FIREBOX PATCH (firebox#RWZ)
 
   wasm::WasmObjectHeader Header;
   std::vector<WasmSection> Sections;

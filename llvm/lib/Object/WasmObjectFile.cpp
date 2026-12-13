@@ -22,6 +22,7 @@
 #include "llvm/Support/Error.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/LEB128.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/ScopedPrinter.h"
 #include "llvm/TargetParser/SubtargetFeature.h"
 #include "llvm/TargetParser/Triple.h"
@@ -388,8 +389,39 @@ WasmObjectFile::WasmObjectFile(MemoryBufferRef Buffer, Error &Err)
     Sections.push_back(Sec);
   }
 
-  if (HasDylinkSection && !HasLinkingSection)
+  if (HasDylinkSection && !HasLinkingSection) {
+    markFireboxHostOnlyExportsLocal();
     addDylinkImportSymbols();
+  }
+}
+
+// FIREBOX PATCH (firebox#RWZ): a Firebox Linux module's host-only exports
+// (wasm::isFireboxHostOnlyExport: Asyncify's controls, the initializers
+// wasm-ld synthesizes) are no dynamic symbol: the Firebox loader never binds
+// to one and dlsym never finds one. They are local symbols, as an ELF
+// linker makes a hidden (DSO-local) symbol local. So nm prints one with a
+// lowercase letter and nm -D omits it, as nm does an ELF module's local
+// symbols; libtool's global_symbol_pipe, which keeps only uppercase letters,
+// no longer puts asyncify_start_unwind or __wasm_call_ctors in a
+// -dlpreopen table, which the program's link then failed to resolve.
+//
+// A module is Firebox Linux when it NEEDs the family's libc provider, or is
+// that provider (by its soname, else its file name), the rule the Firebox
+// loader uses (wasmer lib/wasix/src/state/module_family.rs). Other wasm
+// modules keep every export global. Before addDylinkImportSymbols, so only
+// export-derived symbols are marked; firebox.soname may follow the export
+// section, so this runs once every section is read.
+// RETIRES with wasm::isFireboxHostOnlyExport.
+void WasmObjectFile::markFireboxHostOnlyExportsLocal() {
+  StringRef Soname = FireboxSoname.empty()
+                         ? sys::path::filename(getFileName())
+                         : FireboxSoname;
+  if (!wasm::isFireboxLinuxProvider(Soname) &&
+      llvm::none_of(DylinkInfo.Needed, wasm::isFireboxLinuxProvider))
+    return;
+  for (WasmSymbol &Sym : Symbols)
+    if (Sym.isDefined() && wasm::isFireboxHostOnlyExport(Sym.Info.Name))
+      Sym.Info.Flags |= wasm::WASM_SYMBOL_BINDING_LOCAL;
 }
 
 // A shared object's exports are its defined symbols (parseExportSection); its

@@ -1,0 +1,92 @@
+# FIREBOX PATCH (firebox#RWZ): a Firebox Linux module's host-only exports
+# (wasm::isFireboxHostOnlyExport) are local symbols, as an ELF linker makes a
+# hidden symbol local: nm prints them with a lowercase letter, which libtool's
+# global_symbol_pipe skips, and nm -D and objdump -T omit them, as they omit
+# an ELF module's local symbols. A module is Firebox Linux when it NEEDs the
+# family's libc provider or is that provider. Every other module keeps every
+# export global.
+
+# RUN: yaml2obj -DNEEDED=libc.musl-wasm32.so.1 %s -o %t.linux.so
+# RUN: llvm-nm %t.linux.so | FileCheck %s --check-prefix=NM --implicit-check-not=asyncify --implicit-check-not=__wasm
+# RUN: llvm-nm -D %t.linux.so | FileCheck %s --check-prefix=NMD --implicit-check-not=asyncify --implicit-check-not=__wasm
+# RUN: llvm-nm -g %t.linux.so | FileCheck %s --check-prefix=NMD --implicit-check-not=asyncify --implicit-check-not=__wasm
+# RUN: llvm-objdump -t %t.linux.so | FileCheck %s --check-prefix=SYMTAB
+# RUN: llvm-objdump -T %t.linux.so | FileCheck %s --check-prefix=DYNSYM --implicit-check-not=asyncify --implicit-check-not=__wasm
+
+# NM:      t __wasm_call_ctors
+# NM-NEXT: t __wasm_init_tls
+# NM-NEXT: t asyncify_get_state
+# NM-NEXT: T plain_fn
+
+# NMD:     T plain_fn
+
+# SYMTAB:      SYMBOL TABLE:
+# SYMTAB-DAG:  l     F CODE {{.*}} asyncify_get_state
+# SYMTAB-DAG:  l     F CODE {{.*}} __wasm_call_ctors
+# SYMTAB-DAG:  l     F CODE {{.*}} __wasm_init_tls
+# SYMTAB-DAG:  g     F CODE {{.*}} plain_fn
+
+# DYNSYM:      DYNAMIC SYMBOL TABLE:
+# DYNSYM-NEXT: g    DF CODE {{.*}} plain_fn
+
+## The provider itself, named by its soname or its file name.
+# RUN: rm -rf %t.dir && mkdir -p %t.dir
+# RUN: yaml2obj -DNEEDED=libfoo.so.1 %s -o %t.dir/libc.musl-wasm64.so.1
+# RUN: llvm-nm -D %t.dir/libc.musl-wasm64.so.1 | FileCheck %s --check-prefix=NMD --implicit-check-not=asyncify --implicit-check-not=__wasm
+
+## Any other module: every export is a global symbol, as before.
+# RUN: yaml2obj -DNEEDED=libfoo.so.1 %s -o %t.other.so
+# RUN: llvm-nm %t.other.so | FileCheck %s --check-prefix=OTHER
+# RUN: llvm-nm -D %t.other.so | FileCheck %s --check-prefix=OTHER
+# OTHER:      T __wasm_call_ctors
+# OTHER-NEXT: T __wasm_init_tls
+# OTHER-NEXT: T asyncify_get_state
+# OTHER-NEXT: T plain_fn
+
+--- !WASM
+FileHeader:
+  Version:         0x1
+Sections:
+  - Type:            CUSTOM
+    Name:            dylink.0
+    MemorySize:      0
+    MemoryAlignment: 0
+    TableSize:       0
+    TableAlignment:  0
+    Needed:
+      - [[NEEDED]]
+  - Type:            TYPE
+    Signatures:
+      - Index:           0
+        ParamTypes:      []
+        ReturnTypes:     []
+  - Type:            FUNCTION
+    FunctionTypes:   [ 0, 0, 0, 0 ]
+  - Type:            EXPORT
+    Exports:
+      - Name:            plain_fn
+        Kind:            FUNCTION
+        Index:           0
+      - Name:            asyncify_get_state
+        Kind:            FUNCTION
+        Index:           1
+      - Name:            __wasm_call_ctors
+        Kind:            FUNCTION
+        Index:           2
+      - Name:            __wasm_init_tls
+        Kind:            FUNCTION
+        Index:           3
+  - Type:            CODE
+    Functions:
+      - Index:           0
+        Locals:
+        Body:            0B
+      - Index:           1
+        Locals:
+        Body:            0B
+      - Index:           2
+        Locals:
+        Body:            0B
+      - Index:           3
+        Locals:
+        Body:            0B

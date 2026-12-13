@@ -1866,9 +1866,11 @@ Symbol *SymbolTable::bindReference(FunctionSymbol *target,
 // FIREBOX PATCH (firebox#J38): see bindWrappedReferences. In a Firebox Linux
 // link a reference to __real_<name> is bound by name after -wrap, whatever
 // it declared, so references of several signatures to it, none defined, are
-// not a mismatch (handleSymbolVariants).
+// not a mismatch (handleSymbolVariants). Nor are references to <name>
+// itself, which reach __wrap_<name>.
 void SymbolTable::addWrappedName(StringRef name) {
   wrappedReals.insert(CachedHashStringRef(saver().save("__real_" + name)));
+  wrappedReals.insert(CachedHashStringRef(saver().save(name)));
 }
 
 // FIREBOX PATCH (firebox#J38): after -wrap in a Firebox Linux link, for any
@@ -1890,24 +1892,30 @@ void SymbolTable::addWrappedName(StringRef name) {
 // undefined function is null on Linux; to a strong one it is an error. A
 // symbol local to its file is not the name. (wrapProgramMain binds the
 // references to main's names; this binds the files' own definitions of
-// `main`.) One pass serves every wrapped name.
+// `main`.) One pass serves every wrapped name. A -r link binds them the same
+// way, except a call of another signature than its target's, which it
+// cannot carry and refuses by name (below).
 void SymbolTable::bindWrappedReferences(ArrayRef<StringRef> names) {
   struct Targets {
     FunctionSymbol *target;
     bool programMain;
+    StringRef name; // the wrapped name
   };
   DenseMap<CachedHashStringRef, Targets> byName;
   for (StringRef name : names) {
     bool programMain = name == "main";
+    // A -r link keeps main's renaming (wrapProgramMain).
+    if (programMain && ctx.arg.relocatable)
+      continue;
     auto *wrap =
         dyn_cast_or_null<FunctionSymbol>(find(("__wrap_" + name).str()));
-    byName[CachedHashStringRef(name)] = {wrap, programMain};
+    byName[CachedHashStringRef(name)] = {wrap, programMain, name};
     // After SymbolTable::wrap, __real_<name> finds what <name> resolved to.
     // wrapProgramMain binds __real_main.
     if (!programMain) {
       StringRef realName = saver().save("__real_" + name);
       byName[CachedHashStringRef(realName)] = {
-          dyn_cast_or_null<FunctionSymbol>(find(realName)), false};
+          dyn_cast_or_null<FunctionSymbol>(find(realName)), false, name};
     }
   }
   for (ObjFile *file : ctx.objectFiles) {
@@ -1937,6 +1945,25 @@ void SymbolTable::bindWrappedReferences(ArrayRef<StringRef> names) {
       }
       if (called.empty())
         called = calledDirectly(file);
+      if (ctx.arg.relocatable) {
+        // A -r link writes no adapter, and its output can name the target
+        // by one symbol only: a wasm object holds one global symbol per name
+        // (WasmObjectFile refuses a second), so it cannot also carry a
+        // reference to it of the call's signature for the final link to
+        // adapt. The final link can: the caller's object, linked there with
+        // --wrap, gets an adapter.
+        if (called[index])
+          error(toString(file) + ": -r --wrap=" + it->second.name +
+                ": a call to " + refName + " " + toString(sig) +
+                " reaches " + toString(*target) + ", which is " +
+                toString(*target->signature) +
+                "; a relocatable output cannot carry a call of another "
+                "signature to it. Link " + toString(file) +
+                " in the final link, with --wrap=" + it->second.name);
+        else
+          syms[index] = target;
+        continue;
+      }
       if (target->isDefined()) {
         syms[index] =
             bindReference(target, sig, refName, called[index], programMain);
@@ -2123,6 +2150,7 @@ FunctionSymbol *SymbolTable::localAlias(DefinedFunction *def) {
 //
 // -Bsymbolic binds every defined symbol so, as ELF's does; upstream's binds
 // only the addresses, so a weak definition's calls stayed interposable.
+// -Bsymbolic-functions binds every defined function so.
 //
 // The module's main binds so under either name, weak or strong. A C
 // main(int, char **) defines __main_argc_argv, and clang names a call to it,
@@ -2142,6 +2170,10 @@ bool SymbolTable::bindsLocally(const Symbol *sym) {
     return true;
   if (!isa<FunctionSymbol>(sym))
     return false;
+  // -Bsymbolic-functions: every defined function, as ELF's binds them; data
+  // stays interposable.
+  if (ctx.arg.bsymbolicFunctions)
+    return true;
   StringRef name = sym->getName();
   return name == "main" || name == "__main_argc_argv";
 }
@@ -2210,6 +2242,16 @@ void SymbolTable::separateAdapterAddresses() {
         if (it->second == UINT32_MAX) {
           Symbol *address =
               adapterAddresses.lookup(file->getSymbols()[rel.Index]);
+          // Never to a stub, which has no table slot. A shared library's
+          // definition has none in this module either: its address comes
+          // through a GOT.func entry the loader fills, and a relative
+          // relocation, which can only name a slot of the module's own, is
+          // refused against it (scanRelocations), so the link fails rather
+          // than writing another function's slot.
+          if (!isa<FunctionSymbol>(address) || address->isStub) {
+            addressSlot.erase(it);
+            continue;
+          }
           address->isUsedInRegularObj = true;
           it->second = file->addSymbolSlot(address);
         }
@@ -2469,6 +2511,26 @@ void SymbolTable::handleSymbolVariants() {
     if (!defined && fireboxLinux &&
         wrappedReals.contains(CachedHashStringRef(symName)))
       continue;
+
+    // FIREBOX PATCH (firebox#J38): weak references of several signatures,
+    // none defined, are each null, as ELF's are: the reference the name finds
+    // stays the name's weak undefined symbol (null in an executable,
+    // handleWeakUndefines; imported where the link is dynamic), and every
+    // other one becomes a stub of its own signature, whose address is 0 and
+    // whose call traps (a call through null). A -r link keeps upstream's
+    // error: its output carries one symbol per name.
+    if (!defined && fireboxLinux && !ctx.arg.relocatable &&
+        llvm::all_of(variants, [](Symbol *s) {
+          return isa<UndefinedFunction>(s) && s->isWeak();
+        })) {
+      Symbol *named = find(symName);
+      for (auto *symbol : variants)
+        if (symbol != named)
+          replaceWithUnreachable(
+              symbol, *cast<FunctionSymbol>(symbol)->signature,
+              saver().save("undefined_weak:" + toString(*symbol)));
+      continue;
+    }
 
     // If there are no definitions, and the undefined symbols disagree on
     // the signature, there is not we can do since we don't know which one

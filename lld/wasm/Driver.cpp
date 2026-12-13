@@ -1365,6 +1365,7 @@ static void readConfigs(opt::InputArgList &args) {
       args.hasFlag(OPT_allow_multiple_definition,
                    OPT_no_allow_multiple_definition, false);
   ctx.arg.bsymbolic = args.hasArg(OPT_Bsymbolic);
+  ctx.arg.bsymbolicFunctions = args.hasArg(OPT_Bsymbolic_functions);
   ctx.arg.checkFeatures =
       args.hasFlag(OPT_check_features, OPT_no_check_features, true);
   ctx.arg.compressRelocations = args.hasArg(OPT_compress_relocations);
@@ -2866,7 +2867,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
     for (const WrappedSymbol &w : wrapped)
       if (w.name == "main")
         symtab->wrapProgramMain(w.wrap);
-    if (!ctx.arg.relocatable && !wrapped.empty()) {
+    if (!wrapped.empty()) {
       SmallVector<StringRef, 4> names;
       for (const WrappedSymbol &w : wrapped)
         names.push_back(w.name);

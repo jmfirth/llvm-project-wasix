@@ -38,6 +38,10 @@ multiclass B<string name, string help1, string help2> {
 // The following flags are shared with the ELF linker
 def Bsymbolic: F<"Bsymbolic">, HelpText<"Bind defined symbols locally">;
 
+// FIREBOX PATCH (firebox#J38)
+def Bsymbolic_functions: F<"Bsymbolic-functions">,
+  HelpText<"Bind defined functions locally (Firebox Linux targets; ignored on others)">;
+
 def Bdynamic: F<"Bdynamic">, HelpText<"Link against shared libraries">;
 
 def Bstatic: F<"Bstatic">, HelpText<"Do not link against shared libraries (default)">;

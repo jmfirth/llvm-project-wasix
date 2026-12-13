@@ -617,6 +617,53 @@
 # NBADDR-NEXT:   Name: bar
 # NBADAPT:     Name: 'signature_adapter:bar'
 
+## A hidden declaration's address is relative to __table_base, which only a
+## function the module defines has. Bound to a shared library's, whether
+## directly or through a call of another prototype, it is refused, as ELF's
+## linker refuses a hidden reference nothing in the link defines; never
+## another function's slot.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/hb.s -o %t/hb.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/hbc.s -o %t/hbc.o
+# RUN: wasm-ld --experimental-pic -shared %t/bar.o -o %t/libbar.so
+# RUN: not wasm-ld --firebox-linux --experimental-pic -shared %t/hb.o %t/libbar.so -o %t/hb.so 2>&1 | FileCheck %s --check-prefix=HIDSO
+# RUN: not wasm-ld --firebox-linux --experimental-pic -shared %t/hbc.o %t/libbar.so -o %t/hbc.so 2>&1 | FileCheck %s --check-prefix=HIDSO
+# HIDSO: relocation R_WASM_TABLE_INDEX_REL_SLEB is not supported against a symbol a shared library defines `bar`
+
+## -Bsymbolic-functions binds a Firebox Linux shared library's own calls to
+## its weak function to it, and leaves its data interposable (GOT.mem), as
+## ELF's does. Other targets accept it and ignore it.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wkdat.s -o %t/wkdat.o
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared -Bsymbolic-functions %t/wkfoo.o %t/wkdat.o -o %t/bsymf.so
+# RUN: obj2yaml %t/bsymf.so | FileCheck %s --check-prefix=BSYMF
+# RUN: wasm-ld --experimental-pic -shared -Bsymbolic-functions %t/wkfoo.o %t/wkdat.o -o %t/bsymfup.so
+# RUN: obj2yaml %t/bsymfup.so | FileCheck %s --check-prefix=BSYMFUP
+# BSYMF-NOT:   Field: wkfoo
+# BSYMF:       Module: GOT.mem
+# BSYMF-NEXT:  Field: gv
+# BSYMF-NOT:   Field: wkfoo
+# BSYMFUP:     Field: wkfoo
+
+## Weak references of two signatures to a function defined nowhere link,
+## and each is null, as ELF's are; under --wrap too, where each reaches
+## __wrap_wk.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wk1.s -o %t/wk1.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wk2.s -o %t/wk2.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wkw.s -o %t/wkw.o
+# RUN: wasm-ld %t/start.o %t/argv.o %t/wk1.o %t/wk2.o --export=wk1 --export=wk2 -o %t/wkv.wasm
+# RUN: obj2yaml %t/wkv.wasm | FileCheck %s --check-prefix=WKV
+# WKV: Name: 'undefined_weak:wk'
+# RUN: wasm-ld %t/start.o %t/argv.o %t/wk1.o %t/wk2.o %t/wkw.o --wrap=wk --export=wk1 --export=wk2 -o %t/wkvw.wasm
+# RUN: obj2yaml %t/wkvw.wasm | FileCheck %s --check-prefix=WKVW
+# WKVW: Name: 'signature_adapter:wk'
+
+## -r --wrap=foo where a call's prototype differs from __wrap_foo's: the
+## relocatable output cannot carry the call, so the link says so by name,
+## not as a linker bug.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wfv.s -o %t/wfv.o
+# RUN: not wasm-ld -r --firebox-linux --wrap=foo %t/callfoo2.o %t/wfv.o -o %t/rwfv.o 2>&1 | FileCheck %s --check-prefix=RWFV
+# RWFV:     error: {{.*}}callfoo2.o: -r --wrap=foo: a call to foo (i32) -> i32 reaches __wrap_foo, which is () -> i32
+# RWFV-NOT: internal linker error
+
 #--- transform.sh
 #!/bin/sh
 exit 0
@@ -1103,6 +1150,79 @@ addr_qb:
 bar:
   .functype bar (i32) -> (i32)
   local.get 0
+  end_function
+#--- hb.s
+.functype bar (i32) -> (i32)
+.hidden bar
+.globaltype __table_base, i32, immutable
+.globl addr_hb
+addr_hb:
+  .functype addr_hb () -> (i32)
+  global.get __table_base
+  i32.const bar@TBREL
+  i32.add
+  end_function
+#--- hbc.s
+.functype bar () -> (i32)
+.hidden bar
+.globaltype __table_base, i32, immutable
+.globl addr_hbc
+addr_hbc:
+  .functype addr_hbc () -> (i32)
+  call bar
+  drop
+  global.get __table_base
+  i32.const bar@TBREL
+  i32.add
+  end_function
+#--- wkdat.s
+.globl lib_gv
+lib_gv:
+  .functype lib_gv () -> (i32)
+  global.get gv@GOT
+  end_function
+.section .data.gv,"",@
+.globl gv
+gv:
+  .int32 10
+  .size gv, 4
+#--- wk1.s
+.functype wk (i32) -> (i32)
+.weak wk
+.globl wk1
+wk1:
+  .functype wk1 () -> (i32)
+  i32.const 3
+  call wk
+  i32.const wk
+  i32.add
+  end_function
+#--- wk2.s
+.functype wk () -> ()
+.weak wk
+.globl wk2
+wk2:
+  .functype wk2 () -> (i32)
+  call wk
+  i32.const wk
+  end_function
+#--- wkw.s
+.functype __real_wk (i32) -> (i32)
+.weak __real_wk
+.globl __wrap_wk
+__wrap_wk:
+  .functype __wrap_wk (i32) -> (i32)
+  local.get 0
+  call __real_wk
+  end_function
+#--- wfv.s
+.functype __real_foo () -> (i32)
+.globl __wrap_foo
+__wrap_foo:
+  .functype __wrap_foo () -> (i32)
+  call __real_foo
+  i32.const 1000
+  i32.add
   end_function
 #--- getenv.ll
 target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"

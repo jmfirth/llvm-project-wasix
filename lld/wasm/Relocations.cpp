@@ -208,7 +208,13 @@ void scanRelocations(InputChunk *chunk) {
       }
     }
 
-    if (!ctx.arg.relocatable && sym->isUndefined()) {
+    // FIREBOX PATCH (firebox#J38): a shared library's symbol too. A
+    // relative relocation is the module's own address of a symbol it
+    // defines (a hidden declaration, which the compiler addresses relative to
+    // __table_base or __memory_base); a symbol another module defines has
+    // none, and the value written was another function's slot. ELF's linker
+    // refuses a hidden reference that no object defines (undefined reference).
+    if (!ctx.arg.relocatable && (sym->isUndefined() || sym->isShared())) {
       switch (reloc.Type) {
       case R_WASM_TABLE_INDEX_REL_SLEB:
       case R_WASM_TABLE_INDEX_REL_SLEB64:
@@ -218,11 +224,15 @@ void scanRelocations(InputChunk *chunk) {
         // `__memory_base` or `__table_base` and as such only make sense for
         // defined symbols.
         error(toString(file) + ": relocation " + relocTypeToString(reloc.Type) +
-              " is not supported against an undefined symbol `" +
+              " is not supported against " +
+              (sym->isShared() ? "a symbol a shared library defines `"
+                               : "an undefined symbol `") +
               toString(*sym) + "`");
         break;
       }
+    }
 
+    if (!ctx.arg.relocatable && sym->isUndefined()) {
       if (!sym->isWeak()) {
         // Report undefined symbols
         reportUndefined(file, sym);

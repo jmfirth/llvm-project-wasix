@@ -112,20 +112,26 @@ static void checkCallType(ObjFile *file, const WasmRelocation &reloc,
 // the symbol has none: it is undefined, or a shared library defines it. Where
 // the object itself defines the symbol too (a weak or hidden definition of
 // its own, which lost to a shared library linked ahead of it, firebox#1F7),
-// the message says so rather than blame the shared library alone.
+// the message says so rather than blame the shared library alone. Only then:
+// the object's symbol must be the one the relocation reached by name (under
+// --wrap the slot names another symbol), and the shared library must come
+// before the object in the link order.
 static std::string noOwnAddress(ObjFile *file, const WasmRelocation &reloc,
                                 const Symbol *sym) {
   std::string name = "`" + toString(*sym) + "`";
   if (!sym->isShared())
     return (sym->isDefined() ? "symbol " : "an undefined symbol ") + name;
   const WasmObjectFile *obj = file->getWasmObj();
-  if (reloc.Index < obj->getNumberOfSymbols()) {
+  InputFile *lib = sym->getFile();
+  if (reloc.Index < obj->getNumberOfSymbols() && lib &&
+      lib->linkOrder < file->linkOrder) {
     llvm::object::DataRefImpl ref;
     ref.d.b = reloc.Index;
-    if (obj->getWasmSymbol(ref).isDefined())
+    const WasmSymbol &own = obj->getWasmSymbol(ref);
+    if (own.isDefined() && own.Info.Name == sym->getName())
       return name + ", which this object defines, but which the link bound to "
                     "the definition of " +
-             toString(sym->getFile()) + ", linked ahead of it";
+             toString(lib) + ", linked ahead of it";
   }
   return "a symbol a shared library defines " + name;
 }

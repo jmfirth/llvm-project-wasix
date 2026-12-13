@@ -634,6 +634,16 @@
 # RUN: not wasm-ld --firebox-linux --experimental-pic -shared %t/libbar.so %t/hbown.o -o %t/hbown.so 2>&1 | FileCheck %s --check-prefix=HIDOWN
 # HIDOWN:     hbown.o: relocation R_WASM_TABLE_INDEX_REL_SLEB is not supported against `bar`, which this object defines, but which the link bound to the definition of {{.*}}libbar.so, linked ahead of it
 # HIDOWN-NOT: a symbol a shared library defines
+## Under --wrap=bar the reference reaches __wrap_bar, which the object does
+## not define, so the error does not say it does; nor that the library is
+## linked ahead of the object when it is linked after it.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wbar.s -o %t/wbar.o
+# RUN: wasm-ld --experimental-pic -shared %t/wbar.o -o %t/libwbar.so
+# RUN: not wasm-ld --firebox-linux --experimental-pic -shared --wrap=bar %t/libwbar.so %t/hbown.o -o %t/hbwrap.so 2>&1 | FileCheck %s --check-prefix=HIDWRAP
+# RUN: not wasm-ld --firebox-linux --experimental-pic -shared --wrap=bar %t/hbown.o %t/libwbar.so -o %t/hbwrap2.so 2>&1 | FileCheck %s --check-prefix=HIDWRAP
+# HIDWRAP:     hbown.o: relocation R_WASM_TABLE_INDEX_REL_SLEB is not supported against a symbol a shared library defines `__wrap_bar`
+# HIDWRAP-NOT: which this object defines
+# HIDWRAP-NOT: ahead of it
 ## A TLS offset is this module's TLS block, which a shared library's
 ## variable is not in: refused, as for an undefined one.
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/tvdef.s -o %t/tvdef.o
@@ -1259,6 +1269,17 @@ user:
 .section .debug_info,"",@
   .int32 bar
   .int32 user
+#--- wbar.s
+.globl bar
+bar:
+  .functype bar (i32) -> (i32)
+  local.get 0
+  end_function
+.globl __wrap_bar
+__wrap_bar:
+  .functype __wrap_bar (i32) -> (i32)
+  local.get 0
+  end_function
 #--- tvdef.s
 .section .data.tv,"",@
 .globl tv

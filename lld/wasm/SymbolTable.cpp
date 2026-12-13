@@ -47,6 +47,9 @@ void SymbolTable::addFile(InputFile *file, StringRef symName) {
       message(toString(file));
     // If we are not reporting undefined symbols that we don't actualy
     // parse the shared library symbol table.
+    // FIREBOX PATCH (firebox#J38): a shared library has a place in the link
+    // order too (InputFile::linkOrder), which the diagnostics name.
+    f->linkOrder = nextLinkOrder++;
     f->parse();
     ctx.sharedFiles.push_back(f);
     return;

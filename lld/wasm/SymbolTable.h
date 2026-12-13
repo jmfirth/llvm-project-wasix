@@ -149,9 +149,12 @@ public:
   void adaptProgramMain();
   void wrapProgramMain(Symbol *wrapSym);
   void addWrappedName(StringRef name);
-  void bindWrappedReferences(StringRef name);
+  void bindWrappedReferences(ArrayRef<StringRef> names);
   void extractEnvpProvider();
   void resolveProgramMain();
+  bool bindsLocally(const Symbol *sym);
+  void settleWrapSymbol(Symbol *wrap, Symbol *sym, Symbol *real);
+  void separateAdapterAddresses();
 
 private:
   std::pair<Symbol *, bool> insert(StringRef name, const InputFile *file);
@@ -163,13 +166,16 @@ private:
                                         StringRef debugName);
   void replaceWithUndefined(Symbol *sym);
   void replaceWithAdapter(Symbol *sym, FunctionSymbol *target,
-                          StringRef debugName);
+                          StringRef debugName, Symbol *address = nullptr);
   void replaceWithEntryAdapter(FunctionSymbol *sym, FunctionSymbol *target);
   Symbol *bindBySignature(FunctionSymbol *target, const WasmSignature &sig,
                           StringRef name, bool programMain);
   Symbol *bindReference(FunctionSymbol *target, const WasmSignature &sig,
                         StringRef name, bool calledDirectly, bool programMain);
   FunctionSymbol *ownDefinition(DefinedFunction *def);
+  FunctionSymbol *localAlias(DefinedFunction *def);
+  void bindRelocatableRealMain(ObjFile *file, Symbol *&slot,
+                               const WasmSignature &sig);
   bool mainDefinedAsEntry();
   void dropDemotedVariants(StringRef name);
   FunctionSymbol *envpProvider(const WasmSignature &from,
@@ -213,6 +219,11 @@ private:
   llvm::SmallVector<BoundReference, 0> boundReferences;
   // FIREBOX PATCH (firebox#J38): see addWrappedName.
   llvm::DenseSet<llvm::CachedHashStringRef> wrappedReals;
+  // FIREBOX PATCH (firebox#J38): see localAlias.
+  llvm::DenseMap<const Symbol *, FunctionSymbol *> localAliases;
+  // FIREBOX PATCH (firebox#8ZY, #J38): see separateAdapterAddresses. Each
+  // call adapter, with the symbol whose address its name has.
+  llvm::DenseMap<const Symbol *, Symbol *> adapterAddresses;
 
   // FIREBOX PATCH (firebox#7JX): see addSharedReference. Each name, with the
   // first shared library that references it non-weakly (for --why-extract),

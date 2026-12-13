@@ -2860,18 +2860,27 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Apply symbol renames for -wrap.
   if (!wrapped.empty())
     wrapSymbols(wrapped);
-  // FIREBOX PATCH (firebox#J38): see SymbolTable::wrapProgramMain and
-  // bindWrappedReferences.
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::wrapProgramMain,
+  // bindWrappedReferences and settleWrapSymbol.
   if (fireboxLinux) {
     for (const WrappedSymbol &w : wrapped)
       if (w.name == "main")
         symtab->wrapProgramMain(w.wrap);
-    if (!ctx.arg.relocatable)
+    if (!ctx.arg.relocatable && !wrapped.empty()) {
+      SmallVector<StringRef, 4> names;
       for (const WrappedSymbol &w : wrapped)
-        symtab->bindWrappedReferences(w.name);
+        names.push_back(w.name);
+      symtab->bindWrappedReferences(names);
+    }
+    for (const WrappedSymbol &w : wrapped)
+      symtab->settleWrapSymbol(w.wrap, w.sym, w.real);
   }
   if (errorCount())
     return;
+  // FIREBOX PATCH (firebox#8ZY, #J38): see
+  // SymbolTable::separateAdapterAddresses. After every adapter is made.
+  if (!ctx.arg.relocatable)
+    symtab->separateAdapterAddresses();
 
   // FIREBOX PATCH (firebox#4AK): what the output exports, before the
   // exports become GC roots (markLive).

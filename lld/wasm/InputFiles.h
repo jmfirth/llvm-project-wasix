@@ -62,6 +62,14 @@ public:
 
   MutableArrayRef<Symbol *> getMutableSymbols() { return symbols; }
 
+  // FIREBOX PATCH (firebox#8ZY, #J38): a slot no symbol of the object names,
+  // for relocations the linker binds apart from the others to one symbol
+  // (SymbolTable::separateAdapterAddresses). Returns its index.
+  uint32_t addSymbolSlot(Symbol *sym) {
+    symbols.push_back(sym);
+    return symbols.size() - 1;
+  }
+
   // An InputFile is considered live if any of the symbols defined by it
   // are live.
   void markLive() { live = true; }

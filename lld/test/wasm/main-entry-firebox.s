@@ -531,6 +531,84 @@
 # DATADUP-NEXT: >>> defined in {{.*}}datamain.o
 # DATADUP-NEXT: >>> defined in {{.*}}argv.o
 
+## A shared library's own calls to its own main, and its own &main, reach its
+## own main, weak or strong, under the name a C main(int, char **) has: not
+## an import, nor a GOT.func entry, which the program's __main_argc_argv
+## would fill. The definition is still exported.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/callmac.s -o %t/callmac.o
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared %t/weakargv.o %t/callmac.o -o %t/soownw.so
+# RUN: obj2yaml %t/soownw.so | FileCheck %s --check-prefix=SOOWN
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared %t/argv.o %t/callmac.o -o %t/soowns.so
+# RUN: obj2yaml %t/soowns.so | FileCheck %s --check-prefix=SOOWN
+# SOOWN-NOT:  Field: __main_argc_argv
+# SOOWN:      - Name: __main_argc_argv
+# SOOWN-NEXT:   Kind: FUNCTION
+# SOOWN-NOT:  Field: __main_argc_argv
+
+## -Bsymbolic binds a shared library's own calls to its weak definition to
+## it, as ELF's does; upstream's imported it. Other targets keep upstream's.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wkfoo.s -o %t/wkfoo.o
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared -Bsymbolic %t/wkfoo.o -o %t/bsym.so
+# RUN: obj2yaml %t/bsym.so | FileCheck %s --check-prefix=BSYM
+# RUN: wasm-ld --experimental-pic -shared -Bsymbolic %t/wkfoo.o -o %t/bsymup.so
+# RUN: obj2yaml %t/bsymup.so | FileCheck %s --check-prefix=BSYMUP
+# BSYM-NOT:   Field: wkfoo
+# BSYM:       - Name: wkfoo
+# BSYM-NOT:   Field: wkfoo
+# BSYMUP:     Field: wkfoo
+
+## Under --wrap=foo with foo defined nowhere, weak references to __real_foo
+## of two signatures: each is null, and a call through another signature than
+## foo's reaches a stub of its own type, not foo's. A strong one is an error,
+## never a module whose call has its callee's wrong type.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/uwfw.s -o %t/uwfw.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/uwv.s -o %t/uwv.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/usv.s -o %t/usv.o
+# RUN: wasm-ld %t/start.o %t/argv.o %t/uwfw.o %t/uwv.o --wrap=foo --export=__wrap_foo --export=call_rv -o %t/uweak.wasm
+# RUN: obj2yaml %t/uweak.wasm | FileCheck %s --check-prefix=UWEAK
+# UWEAK: Name: undefined_stub
+# RUN: not wasm-ld %t/start.o %t/argv.o %t/uwfw.o %t/usv.o --wrap=foo --export=__wrap_foo --export=call_sv -o %t/ustrong.wasm 2>&1 | FileCheck %s --check-prefix=USTRONG
+# USTRONG: error: function signature mismatch: __real_foo
+
+## -r --wrap=main: __real_main is a reference to the program's main, which
+## a -r link that defines it by __main_argc_argv, beside a weak `main` of
+## another signature it demotes, names by that: not the demoted `main`, which
+## the output does not carry, nor a `main` of another type. In bitcode too,
+## where __wrap_main is defined nowhere and nothing refers to it.
+# RUN: wasm-ld -r --firebox-linux --wrap=main %t/wrapmain.o %t/argv.o %t/rwv.o -o %t/rwm3.o
+# RUN: wasm-ld %t/start.o %t/rwm3.o --export=__wrap_main --export=__main_argc_argv -o %t/rwm3.wasm
+# RUN: obj2yaml %t/rwm3.wasm | FileCheck %s --check-prefix=RWM3
+# RWM3:      - Name: __main_argc_argv
+# RWM3-NEXT:   Kind: FUNCTION
+# RWM3-NEXT:   Index: [[#RWMAIN:]]
+# RWM3:      Body: 2000200110[[#%X,RWMAIN+128]]8080800041E4006A0B
+# RUN: llvm-as %t/argvfull.ll -o %t/argvfull.bc
+# RUN: llvm-as %t/rwv.ll -o %t/rwvfull.bc
+# RUN: wasm-ld -r --firebox-linux --wrap=main %t/argvfull.bc %t/rwvfull.bc -o %t/rwlto.o
+# RUN: wasm-ld %t/start.o %t/rwlto.o --export=__main_argc_argv -o %t/rwlto.wasm
+# RUN: obj2yaml %t/rwlto.o | FileCheck %s --check-prefix=RWLTO
+# RWLTO-NOT: Field: __wrap_main
+
+## &bar is bar's, whatever the link order: a call through another prototype
+## linked first reaches bar through an adapter, and the adapter is the call's
+## alone, not the table slot every &bar takes.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/cb.s -o %t/cb.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/pb.s -o %t/pb.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/qb.s -o %t/qb.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/bar.s -o %t/bar.o
+# RUN: wasm-ld --no-gc-sections %t/start.o %t/argv.o %t/cb.o %t/pb.o %t/qb.o %t/bar.o -o %t/nb.wasm
+# RUN: obj2yaml %t/nb.wasm | FileCheck %s --check-prefix=NBADDR
+# RUN: wasm-ld --no-gc-sections %t/start.o %t/argv.o %t/bar.o %t/qb.o %t/pb.o %t/cb.o -o %t/nb2.wasm
+# RUN: obj2yaml %t/nb2.wasm | FileCheck %s --check-prefix=NBADDR
+# RUN: obj2yaml %t/nb2.wasm | FileCheck %s --check-prefix=NBADAPT
+# RUN: obj2yaml %t/nb.wasm | FileCheck %s --check-prefix=NBADAPT
+# NBADDR:      - Type: ELEM
+# NBADDR:          Functions: [ [[#NBF:]] ]
+# NBADDR:      FunctionNames:
+# NBADDR:      - Index: [[#NBF]]
+# NBADDR-NEXT:   Name: bar
+# NBADAPT:     Name: 'signature_adapter:bar'
+
 #--- transform.sh
 #!/bin/sh
 exit 0
@@ -926,6 +1004,97 @@ addr_eq:
   i32.const foo
   i32.const __wrap_foo
   i32.eq
+  end_function
+#--- callmac.s
+.functype __main_argc_argv (i32, i32) -> (i32)
+.globl lib_call_main
+lib_call_main:
+  .functype lib_call_main () -> (i32)
+  i32.const 0
+  i32.const 0
+  call __main_argc_argv
+  end_function
+.globl lib_main_addr
+lib_main_addr:
+  .functype lib_main_addr () -> (i32)
+  global.get __main_argc_argv@GOT
+  end_function
+#--- wkfoo.s
+.weak wkfoo
+wkfoo:
+  .functype wkfoo () -> (i32)
+  i32.const 3
+  end_function
+.globl call_wkfoo
+call_wkfoo:
+  .functype call_wkfoo () -> (i32)
+  call wkfoo
+  end_function
+#--- uwfw.s
+.functype __real_foo (i32) -> (i32)
+.weak __real_foo
+.functype foo (i32) -> (i32)
+.weak foo
+.globl call_wfoo
+call_wfoo:
+  .functype call_wfoo (i32) -> (i32)
+  local.get 0
+  call foo
+  end_function
+.globl __wrap_foo
+__wrap_foo:
+  .functype __wrap_foo (i32) -> (i32)
+  local.get 0
+  call __real_foo
+  end_function
+#--- uwv.s
+.functype __real_foo () -> ()
+.weak __real_foo
+.globl call_rv
+call_rv:
+  .functype call_rv () -> (i32)
+  call __real_foo
+  i32.const __real_foo
+  end_function
+#--- usv.s
+.functype __real_foo () -> ()
+.globl call_sv
+call_sv:
+  .functype call_sv () -> ()
+  call __real_foo
+  end_function
+#--- argvfull.ll
+target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"
+target triple = "wasm32-unknown-linux-muslfirebox"
+define i32 @__main_argc_argv(i32 %0, ptr %1) {
+  ret i32 7
+}
+#--- cb.s
+.functype bar () -> ()
+.globl call_bar
+call_bar:
+  .functype call_bar () -> ()
+  call bar
+  end_function
+#--- pb.s
+.functype bar () -> ()
+.globl pb
+.section .data.pb,"",@
+pb:
+  .int32 bar
+  .size pb, 4
+#--- qb.s
+.functype bar (i32) -> (i32)
+.globl addr_qb
+addr_qb:
+  .functype addr_qb () -> (i32)
+  i32.const bar
+  end_function
+#--- bar.s
+.globl bar
+bar:
+  .functype bar (i32) -> (i32)
+  local.get 0
   end_function
 #--- getenv.ll
 target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20"

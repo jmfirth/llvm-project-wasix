@@ -730,8 +730,10 @@ static bool shouldImport(Symbol *sym) {
   // When a symbol is weakly defined in a shared library we need to allow
   // it to be overridden by another module so need to both import
   // and export the symbol.
+  // FIREBOX PATCH (firebox#J38): unless the module's own references bind to
+  // it (SymbolTable::bindsLocally).
   if (ctx.arg.shared && sym->isWeak() && !sym->isUndefined() &&
-      !sym->isHidden())
+      !sym->isHidden() && !symtab->bindsLocally(sym))
     return true;
   if (sym->isShared())
     return true;

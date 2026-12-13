@@ -30,6 +30,9 @@ static bool requiresGOTAccess(const Symbol *sym) {
   // the GOT for symbols that are defined within the current module.
   if (sym->isDefined() && (!ctx.arg.shared || ctx.arg.bsymbolic))
     return false;
+  // FIREBOX PATCH (firebox#J38): see SymbolTable::bindsLocally.
+  if (symtab->bindsLocally(sym))
+    return false;
   return true;
 }
 
@@ -75,6 +78,35 @@ static void reportUndefined(ObjFile *file, Symbol *sym) {
   }
 }
 
+// FIREBOX PATCH (firebox#J38): a direct call is typed by its callee, so a
+// call the linker bound to a function of another type is a module that fails
+// validation. The object's symbol for the callee carries the type the call
+// was compiled against; the symbol the linker bound it to carries the type
+// it reaches. Where they differ the linker bound the call wrongly (a call of
+// another signature reaches its callee through an adapter of its own type,
+// handleSymbolVariants), and the link fails rather than write the module.
+static void checkCallType(ObjFile *file, const WasmRelocation &reloc,
+                          const Symbol *sym) {
+  const WasmObjectFile *obj = file->getWasmObj();
+  if (reloc.Index >= obj->getNumberOfSymbols())
+    return;
+  llvm::object::DataRefImpl ref;
+  ref.d.b = reloc.Index;
+  const WasmSymbol &declared = obj->getWasmSymbol(ref);
+  if (!declared.isTypeFunction() || !declared.Signature)
+    return;
+  const WasmSignature *reached = nullptr;
+  if (auto *d = dyn_cast<DefinedFunction>(sym); d && d->function)
+    reached = &d->function->signature;
+  else if (auto *f = dyn_cast<FunctionSymbol>(sym))
+    reached = f->signature;
+  if (!reached || *reached == *declared.Signature)
+    return;
+  error(toString(file) + ": internal linker error: a call to " +
+        declared.Info.Name + " " + toString(*declared.Signature) +
+        " was bound to " + toString(*sym) + " " + toString(*reached));
+}
+
 static void addGOTEntry(Symbol *sym) {
   if (requiresGOTAccess(sym))
     out.importSec->addGOTEntry(sym);
@@ -87,6 +119,7 @@ void scanRelocations(InputChunk *chunk) {
     return;
   ObjFile *file = chunk->file;
   ArrayRef<WasmSignature> types = file->getWasmObj()->types();
+  bool checkCalls = symtab->isFireboxLinuxLink();
   for (const WasmRelocation &reloc : chunk->getRelocations()) {
     if (reloc.Type == R_WASM_TYPE_INDEX_LEB) {
       // Mark target type as live
@@ -98,6 +131,8 @@ void scanRelocations(InputChunk *chunk) {
 
     // Other relocation types all have a corresponding symbol
     Symbol *sym = file->getSymbols()[reloc.Index];
+    if (checkCalls && reloc.Type == R_WASM_FUNCTION_INDEX_LEB)
+      checkCallType(file, reloc, sym);
 
     switch (reloc.Type) {
     case R_WASM_TABLE_INDEX_I32:

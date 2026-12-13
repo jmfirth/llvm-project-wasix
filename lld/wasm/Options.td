@@ -40,7 +40,7 @@ def Bsymbolic: F<"Bsymbolic">, HelpText<"Bind defined symbols locally">;
 
 // FIREBOX PATCH (firebox#J38)
 def Bsymbolic_functions: F<"Bsymbolic-functions">,
-  HelpText<"Bind defined functions locally (Firebox Linux targets; ignored on others)">;
+  HelpText<"Bind defined functions locally (Firebox Linux targets only)">;
 
 def Bdynamic: F<"Bdynamic">, HelpText<"Link against shared libraries">;
 

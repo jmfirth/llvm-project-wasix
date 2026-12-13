@@ -107,6 +107,29 @@ static void checkCallType(ObjFile *file, const WasmRelocation &reloc,
         " was bound to " + toString(*sym) + " " + toString(*reached));
 }
 
+// FIREBOX PATCH (firebox#J38): the end of the message refusing a relocation
+// that needs the symbol's address in this module (a relative or TLS one) when
+// the symbol has none: it is undefined, or a shared library defines it. Where
+// the object itself defines the symbol too (a weak or hidden definition of
+// its own, which lost to a shared library linked ahead of it, firebox#1F7),
+// the message says so rather than blame the shared library alone.
+static std::string noOwnAddress(ObjFile *file, const WasmRelocation &reloc,
+                                const Symbol *sym) {
+  std::string name = "`" + toString(*sym) + "`";
+  if (!sym->isShared())
+    return (sym->isDefined() ? "symbol " : "an undefined symbol ") + name;
+  const WasmObjectFile *obj = file->getWasmObj();
+  if (reloc.Index < obj->getNumberOfSymbols()) {
+    llvm::object::DataRefImpl ref;
+    ref.d.b = reloc.Index;
+    if (obj->getWasmSymbol(ref).isDefined())
+      return name + ", which this object defines, but which the link bound to "
+                    "the definition of " +
+             toString(sym->getFile()) + ", linked ahead of it";
+  }
+  return "a symbol a shared library defines " + name;
+}
+
 static void addGOTEntry(Symbol *sym) {
   if (requiresGOTAccess(sym))
     out.importSec->addGOTEntry(sym);
@@ -152,10 +175,14 @@ void scanRelocations(InputChunk *chunk) {
       break;
     case R_WASM_MEMORY_ADDR_TLS_SLEB:
     case R_WASM_MEMORY_ADDR_TLS_SLEB64:
-      if (!sym->isDefined()) {
+      // FIREBOX PATCH (firebox#J38): a shared library's symbol too, as for the
+      // relative relocations below: an offset from __tls_base is this
+      // module's TLS block, and a shared library's variable is not in it (the
+      // value written was 0, another variable's offset). isDefined() is true
+      // for a shared symbol.
+      if (!sym->isDefined() || sym->isShared()) {
         error(toString(file) + ": relocation " + relocTypeToString(reloc.Type) +
-              " cannot be used against an undefined symbol `" + toString(*sym) +
-              "`");
+              " cannot be used against " + noOwnAddress(file, reloc, sym));
       }
       // In single-threaded builds TLS is lowered away and TLS data can be
       // merged with normal data and allowing TLS relocation in non-TLS
@@ -224,10 +251,16 @@ void scanRelocations(InputChunk *chunk) {
         // `__memory_base` or `__table_base` and as such only make sense for
         // defined symbols.
         error(toString(file) + ": relocation " + relocTypeToString(reloc.Type) +
-              " is not supported against " +
-              (sym->isShared() ? "a symbol a shared library defines `"
-                               : "an undefined symbol `") +
-              toString(*sym) + "`");
+              " is not supported against " + noOwnAddress(file, reloc, sym));
+        break;
+      case R_WASM_MEMORY_ADDR_LOCREL_I32:
+        // FIREBOX PATCH (firebox#J38): an offset from the place to the symbol,
+        // both in this module's memory; a shared library's symbol is not
+        // (calcNewValue wrote 0). An undefined one keeps upstream's handling.
+        if (sym->isShared())
+          error(toString(file) + ": relocation " +
+                relocTypeToString(reloc.Type) + " is not supported against " +
+                noOwnAddress(file, reloc, sym));
         break;
       }
     }

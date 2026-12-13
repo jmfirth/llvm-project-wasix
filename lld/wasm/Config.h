@@ -51,10 +51,12 @@ enum class BuildIdKind { None, Fast, Sha1, Hexstring, Uuid };
 struct Config {
   bool allowMultipleDefinition;
   bool bsymbolic;
-  // FIREBOX PATCH (firebox#J38): -Bsymbolic-functions. Firebox Linux links
-  // bind defined functions locally (SymbolTable::bindsLocally); other targets
-  // accept it and ignore it (upstream wasm-ld has no such option).
+  // FIREBOX PATCH (firebox#J38): -Bsymbolic-functions, when it is the last of
+  // it and -Bsymbolic. Firebox Linux links bind defined functions locally
+  // (SymbolTable::bindsLocally); other links refuse it, as upstream wasm-ld,
+  // which has no such option, does (bsymbolicFunctionsGiven).
   bool bsymbolicFunctions;
+  bool bsymbolicFunctionsGiven;
   bool checkFeatures;
   bool compressRelocations;
   bool demangle;

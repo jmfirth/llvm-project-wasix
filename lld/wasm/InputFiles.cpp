@@ -209,7 +209,12 @@ uint64_t ObjFile::calcNewValue(const WasmRelocation &reloc, uint64_t tombstone,
     return getTagSymbol(reloc.Index)->getTagIndex();
   case R_WASM_FUNCTION_OFFSET_I32:
   case R_WASM_FUNCTION_OFFSET_I64: {
-    if (isa<UndefinedFunction>(sym)) {
+    // FIREBOX PATCH (firebox#J38): or a shared library's, whose code is not
+    // in this module: the object's own definition lost to it (a weak one
+    // after a shared library that defines the name), and its debug info is
+    // dead, as for a discarded definition. cast<DefinedFunction> read a
+    // SharedFunctionSymbol as one.
+    if (!isa<DefinedFunction>(sym)) {
       return tombstone ? tombstone : reloc.Addend;
     }
     auto *f = cast<DefinedFunction>(sym);

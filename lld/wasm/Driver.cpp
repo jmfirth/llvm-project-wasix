@@ -1365,7 +1365,16 @@ static void readConfigs(opt::InputArgList &args) {
       args.hasFlag(OPT_allow_multiple_definition,
                    OPT_no_allow_multiple_definition, false);
   ctx.arg.bsymbolic = args.hasArg(OPT_Bsymbolic);
-  ctx.arg.bsymbolicFunctions = args.hasArg(OPT_Bsymbolic_functions);
+  // FIREBOX PATCH (firebox#J38): of -Bsymbolic and -Bsymbolic-functions the
+  // last given wins, as in ELF's linker. Only a Firebox Linux link accepts
+  // -Bsymbolic-functions (checked once the link is known to be one).
+  ctx.arg.bsymbolicFunctions = false;
+  if (auto *arg = args.getLastArg(OPT_Bsymbolic, OPT_Bsymbolic_functions)) {
+    ctx.arg.bsymbolicFunctions =
+        arg->getOption().getID() == OPT_Bsymbolic_functions;
+    ctx.arg.bsymbolic = !ctx.arg.bsymbolicFunctions;
+  }
+  ctx.arg.bsymbolicFunctionsGiven = args.hasArg(OPT_Bsymbolic_functions);
   ctx.arg.checkFeatures =
       args.hasFlag(OPT_check_features, OPT_no_check_features, true);
   ctx.arg.compressRelocations = args.hasArg(OPT_compress_relocations);
@@ -2738,6 +2747,13 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // which must see which definitions of `main` and __main_argc_argv prevail.
   bool programMain = ctx.arg.programMain;
   bool fireboxLinux = symtab->isFireboxLinuxLink();
+  // FIREBOX PATCH (firebox#J38): -Bsymbolic-functions is a Firebox Linux
+  // option; elsewhere it is refused as upstream refuses it, never accepted
+  // and ignored.
+  if (ctx.arg.bsymbolicFunctionsGiven && !fireboxLinux) {
+    error("unknown argument: -Bsymbolic-functions");
+    return;
+  }
   bool reconcileMain =
       programMain || (ctx.arg.relocatable && fireboxLinux);
   if (programMain)

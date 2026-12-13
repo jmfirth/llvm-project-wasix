@@ -2518,22 +2518,34 @@ void SymbolTable::handleSymbolVariants() {
       continue;
 
     // FIREBOX PATCH (firebox#J38): weak references of several signatures,
-    // none defined, are each null, as ELF's are: the reference the name finds
-    // stays the name's weak undefined symbol (null in an executable,
-    // handleWeakUndefines; imported where the link is dynamic), and every
-    // other one becomes a stub of its own signature, whose address is 0 and
-    // whose call traps (a call through null). A -r link keeps upstream's
-    // error: its output carries one symbol per name.
+    // none defined, resolve together, as ELF's one symbol does. The reference
+    // the name finds stays the name's weak undefined symbol. Where the link
+    // makes it null (a non-PIC link: handleWeakUndefines), every other one
+    // becomes a stub of its own signature, whose address is 0 and whose call
+    // traps (a call through null). Where it is imported and the loader may
+    // resolve it (PIC: -shared, -pie), every other one becomes an adapter
+    // onto it (#8ZY), with its address: all resolve, or all stay null. A
+    // signature an adapter cannot express keeps upstream's error, as does a
+    // -r link, whose output carries one symbol per name.
     if (!defined && fireboxLinux && !ctx.arg.relocatable &&
         llvm::all_of(variants, [](Symbol *s) {
           return isa<UndefinedFunction>(s) && s->isWeak();
         })) {
-      Symbol *named = find(symName);
-      for (auto *symbol : variants)
-        if (symbol != named)
-          replaceWithUnreachable(
-              symbol, *cast<FunctionSymbol>(symbol)->signature,
-              saver().save("undefined_weak:" + toString(*symbol)));
+      auto *named = cast<FunctionSymbol>(find(symName));
+      for (auto *symbol : variants) {
+        if (symbol == named)
+          continue;
+        auto *f = cast<FunctionSymbol>(symbol);
+        if (!ctx.isPic) {
+          replaceWithUnreachable(f, *f->signature,
+                                 saver().save("undefined_weak:" + toString(*f)));
+        } else if (canAdaptSignature(*f->signature, *named->signature)) {
+          replaceWithAdapter(f, named,
+                             saver().save("signature_adapter:" + toString(*f)));
+        } else {
+          reportFunctionSignatureMismatch(symName, f, named);
+        }
+      }
       continue;
     }
 

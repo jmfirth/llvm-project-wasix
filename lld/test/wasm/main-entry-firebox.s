@@ -628,6 +628,27 @@
 # RUN: not wasm-ld --firebox-linux --experimental-pic -shared %t/hb.o %t/libbar.so -o %t/hb.so 2>&1 | FileCheck %s --check-prefix=HIDSO
 # RUN: not wasm-ld --firebox-linux --experimental-pic -shared %t/hbc.o %t/libbar.so -o %t/hbc.so 2>&1 | FileCheck %s --check-prefix=HIDSO
 # HIDSO: relocation R_WASM_TABLE_INDEX_REL_SLEB is not supported against a symbol a shared library defines `bar`
+## Where the object defines the name itself (a weak hidden definition, which
+## a shared library linked ahead of it wins, firebox#1F7), the error says so.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/hbown.s -o %t/hbown.o
+# RUN: not wasm-ld --firebox-linux --experimental-pic -shared %t/libbar.so %t/hbown.o -o %t/hbown.so 2>&1 | FileCheck %s --check-prefix=HIDOWN
+# HIDOWN:     hbown.o: relocation R_WASM_TABLE_INDEX_REL_SLEB is not supported against `bar`, which this object defines, but which the link bound to the definition of {{.*}}libbar.so, linked ahead of it
+# HIDOWN-NOT: a symbol a shared library defines
+## A TLS offset is this module's TLS block, which a shared library's
+## variable is not in: refused, as for an undefined one.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/tvdef.s -o %t/tvdef.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/tvref.s -o %t/tvref.o
+# RUN: wasm-ld --experimental-pic -shared %t/tvdef.o -o %t/libtv.so
+# RUN: not wasm-ld --firebox-linux --experimental-pic -shared %t/tvref.o %t/libtv.so -o %t/tvref.so 2>&1 | FileCheck %s --check-prefix=TLSSO
+# TLSSO: relocation R_WASM_MEMORY_ADDR_TLS_SLEB cannot be used against a symbol a shared library defines `tv`
+## Debug info of the object's own weak function, which a shared library
+## linked ahead of it wins, is dead, as for a discarded definition: the
+## linker crashed, reading the shared library's symbol as a definition.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wbdbg.s -o %t/wbdbg.o
+# RUN: wasm-ld --experimental-pic -shared %t/libbar.so %t/wbdbg.o -o %t/wbdbg.so
+# RUN: obj2yaml %t/wbdbg.so | FileCheck %s --check-prefix=DBGSO
+# DBGSO:      Name: .debug_info
+# DBGSO-NEXT: Payload: FFFFFFFF
 ## Each module has its own __dso_handle, as ELF's linker defines one for
 ## every output beside a shared library's: a hidden reference to it links.
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/dsoh.s -o %t/dsoh.o
@@ -638,17 +659,23 @@
 
 ## -Bsymbolic-functions binds a Firebox Linux shared library's own calls to
 ## its weak function to it, and leaves its data interposable (GOT.mem), as
-## ELF's does. Other targets accept it and ignore it.
+## ELF's does. Of it and -Bsymbolic the last wins, as in ELF. Other targets
+## refuse it, as upstream does.
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wkdat.s -o %t/wkdat.o
 # RUN: wasm-ld --firebox-linux --experimental-pic -shared -Bsymbolic-functions %t/wkfoo.o %t/wkdat.o -o %t/bsymf.so
 # RUN: obj2yaml %t/bsymf.so | FileCheck %s --check-prefix=BSYMF
-# RUN: wasm-ld --experimental-pic -shared -Bsymbolic-functions %t/wkfoo.o %t/wkdat.o -o %t/bsymfup.so
-# RUN: obj2yaml %t/bsymfup.so | FileCheck %s --check-prefix=BSYMFUP
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared -Bsymbolic -Bsymbolic-functions %t/wkfoo.o %t/wkdat.o -o %t/bsymsf.so
+# RUN: obj2yaml %t/bsymsf.so | FileCheck %s --check-prefix=BSYMF
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared -Bsymbolic-functions -Bsymbolic %t/wkfoo.o %t/wkdat.o -o %t/bsymfs.so
+# RUN: obj2yaml %t/bsymfs.so | FileCheck %s --check-prefix=BSYMLAST
+# RUN: not wasm-ld --experimental-pic -shared -Bsymbolic-functions %t/wkfoo.o %t/wkdat.o -o %t/bsymfup.so 2>&1 | FileCheck %s --check-prefix=BSYMFUP
 # BSYMF-NOT:   Field: wkfoo
 # BSYMF:       Module: GOT.mem
 # BSYMF-NEXT:  Field: gv
 # BSYMF-NOT:   Field: wkfoo
-# BSYMFUP:     Field: wkfoo
+# BSYMLAST-NOT: Field: wkfoo
+# BSYMLAST-NOT: GOT.mem
+# BSYMFUP:     error: unknown argument: -Bsymbolic-functions
 
 ## Weak references of two signatures to a function defined nowhere link,
 ## and each is null, as ELF's are; under --wrap too, where each reaches
@@ -662,6 +689,26 @@
 # RUN: wasm-ld %t/start.o %t/argv.o %t/wk1.o %t/wk2.o %t/wkw.o --wrap=wk --export=wk1 --export=wk2 -o %t/wkvw.wasm
 # RUN: obj2yaml %t/wkvw.wasm | FileCheck %s --check-prefix=WKVW
 # WKVW: Name: 'signature_adapter:wk'
+## Where the link is dynamic (-shared, -pie), the name's weak reference is
+## imported and the loader may resolve it: the other signature's reference
+## is an adapter onto that one import, with its address (GOT.func.wk), so
+## the two resolve together or stay null together. Never a null stub beside
+## an import that resolves.
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wk1p.s -o %t/wk1p.o
+# RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/wk2p.s -o %t/wk2p.o
+# RUN: wasm-ld --firebox-linux --experimental-pic -shared %t/wk1p.o %t/wk2p.o -o %t/wkvso.so
+# RUN: obj2yaml %t/wkvso.so | FileCheck %s --check-prefix=WKVDYN
+# RUN: wasm-ld --firebox-linux --experimental-pic -pie --no-entry --export=wk1 --export=wk2 %t/wk1p.o %t/wk2p.o -o %t/wkvpie.wasm
+# RUN: obj2yaml %t/wkvpie.wasm | FileCheck %s --check-prefix=WKVDYN
+# WKVDYN:      Type: IMPORT
+# WKVDYN:      Field: wk
+# WKVDYN-NEXT: Kind: FUNCTION
+# WKVDYN-NOT:  Field: wk
+# WKVDYN:      Module: GOT.func
+# WKVDYN-NEXT: Field: wk
+# WKVDYN-NOT:  Field: wk
+# WKVDYN-NOT:  undefined_weak
+# WKVDYN:      Name: 'signature_adapter:wk'
 
 ## -r --wrap=foo where a call's prototype differs from __wrap_foo's: the
 ## relocatable output cannot carry the call, so the link says so by name,
@@ -1181,6 +1228,72 @@ addr_hbc:
   global.get __table_base
   i32.const bar@TBREL
   i32.add
+  end_function
+#--- hbown.s
+.hidden bar
+.weak bar
+.globaltype __table_base, i32, immutable
+bar:
+  .functype bar (i32) -> (i32)
+  local.get 0
+  end_function
+.globl addr_hbown
+addr_hbown:
+  .functype addr_hbown () -> (i32)
+  global.get __table_base
+  i32.const bar@TBREL
+  i32.add
+  end_function
+#--- wbdbg.s
+.weak bar
+bar:
+  .functype bar (i32) -> (i32)
+  local.get 0
+  end_function
+.globl user
+user:
+  .functype user () -> (i32)
+  i32.const 1
+  call bar
+  end_function
+.section .debug_info,"",@
+  .int32 bar
+  .int32 user
+#--- tvdef.s
+.section .data.tv,"",@
+.globl tv
+tv:
+  .int32 42
+  .size tv, 4
+#--- tvref.s
+.hidden tv
+.globaltype __tls_base, i32
+.globl get_tv
+get_tv:
+  .functype get_tv () -> (i32)
+  global.get __tls_base
+  i32.const tv@TLSREL
+  i32.add
+  end_function
+#--- wk1p.s
+.functype wk (i32) -> (i32)
+.weak wk
+.globl wk1
+wk1:
+  .functype wk1 () -> (i32)
+  i32.const 3
+  call wk
+  global.get wk@GOT
+  i32.add
+  end_function
+#--- wk2p.s
+.functype wk () -> ()
+.weak wk
+.globl wk2
+wk2:
+  .functype wk2 () -> (i32)
+  call wk
+  global.get wk@GOT
   end_function
 #--- dsoh.s
 .section .data.__dso_handle,"",@

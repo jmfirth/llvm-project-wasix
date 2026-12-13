@@ -1623,8 +1623,9 @@ void SymbolTable::bindRelocatableRealMain(ObjFile *file, Symbol *&slot,
     return;
   }
   if (!find("__main_argc_argv"))
-    entry = cast<FunctionSymbol>(addUndefinedFunction(
-        "__main_argc_argv", std::nullopt, std::nullopt, 0, file, &sig, true));
+    entry = cast<FunctionSymbol>(
+        addUndefinedFunction("__main_argc_argv", std::nullopt, std::nullopt,
+                             WASM_SYMBOL_UNDEFINED, file, &sig, true));
   if (entry && takes(entry))
     return;
   error(toString(file) + ": __real_main " + toString(sig) +
@@ -1945,6 +1946,11 @@ void SymbolTable::bindWrappedReferences(ArrayRef<StringRef> names) {
         // Null, and a call traps (handleWeakUndefines' stub, of this
         // reference's signature).
         syms[index] = createUndefinedStub(sig);
+      } else if (ctx.arg.unresolvedSymbols == UnresolvedPolicy::ReportError &&
+                 !ctx.arg.importUndefined) {
+        // The link reports the target undefined, as ELF's does for a strong
+        // reference to it.
+        error(toString(file) + ": undefined symbol: " + toString(*target));
       } else {
         error("function signature mismatch: " + refName + "\n>>> called as " +
               toString(sig) + " in " + toString(file) + "\n>>> which " +

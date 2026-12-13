@@ -568,7 +568,7 @@
 # RUN: obj2yaml %t/uweak.wasm | FileCheck %s --check-prefix=UWEAK
 # UWEAK: Name: undefined_stub
 # RUN: not wasm-ld %t/start.o %t/argv.o %t/uwfw.o %t/usv.o --wrap=foo --export=__wrap_foo --export=call_sv -o %t/ustrong.wasm 2>&1 | FileCheck %s --check-prefix=USTRONG
-# USTRONG: error: function signature mismatch: __real_foo
+# USTRONG: error: {{.*}}usv.o: undefined symbol: foo
 
 ## -r --wrap=main: __real_main is a reference to the program's main, which
 ## a -r link that defines it by __main_argc_argv, beside a weak `main` of
@@ -588,6 +588,14 @@
 # RUN: wasm-ld %t/start.o %t/rwlto.o --export=__main_argc_argv -o %t/rwlto.wasm
 # RUN: obj2yaml %t/rwlto.o | FileCheck %s --check-prefix=RWLTO
 # RWLTO-NOT: Field: __wrap_main
+## Beside a `main` of another signature and no __main_argc_argv, a
+## __real_main(argc, argv) reference names an undefined __main_argc_argv,
+## which the final link adapts to `main`.
+# RUN: wasm-ld -r --firebox-linux --wrap=main %t/wrapmain.o %t/charmain.o -o %t/rwcm.o
+# RUN: obj2yaml %t/rwcm.o | FileCheck %s --check-prefix=RWCM
+# RUN: wasm-ld %t/start.o %t/rwcm.o --export=__wrap_main -o %t/rwcm.wasm
+# RWCM:      Name: __main_argc_argv
+# RWCM-NEXT: Flags: [ UNDEFINED ]
 
 ## &bar is bar's, whatever the link order: a call through another prototype
 ## linked first reaches bar through an adapter, and the adapter is the call's

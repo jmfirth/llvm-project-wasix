@@ -679,6 +679,13 @@
 // RUN: %clang -### --target=wasm64-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_FORK_64 %s
 // FBX_FORK_64: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "--enable-memory64" "-g" "-o" "a.out"
+// A program for standard output (`-o -`) is linked to a temporary file, which
+// the transform reads and writes out: linked to standard output, the transform
+// would read standard input and append a second module.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -o - 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_STDOUT %s
+// FBX_FORK_STDOUT: wasm-ld{{.*}}" "-o" "[[TMP:[^"]*link-[^"]*\.wasm]]" "--keep-section=target_features"
+// FBX_FORK_STDOUT-NEXT: fbx-transform" "[[TMP]]" "--asyncify" "--no-inline=*" "-O2" "-g" "-o" "-"
 // -r makes no module, and a run that only asks wasm-ld its version writes none.
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -r %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_FORK_NONE %s

@@ -503,8 +503,18 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
 
   ToolChain.addProfileRTLibs(Args, CmdArgs);
 
+  // The file the linker writes. A module the fork transform rewrites for
+  // standard output (`-o -`) is linked to a temporary file, which the
+  // transform reads and writes out: linked straight to standard output, the
+  // transform would read its input from standard input and append a second
+  // module after the linker's, which no loader accepts.
+  const char *LinkOutput = Output.getFilename();
+  if (fireboxLinuxForkTransform(ToolChain.getTriple(), Args) &&
+      StringRef(LinkOutput) == "-")
+    LinkOutput = C.addTempFile(Args.MakeArgString(
+        ToolChain.getDriver().GetTemporaryPath("link", "wasm")));
   CmdArgs.push_back("-o");
-  CmdArgs.push_back(Output.getFilename());
+  CmdArgs.push_back(LinkOutput);
 
   // Don't use wasm-opt by default on `wasip2` as it doesn't have support for
   // components at this time. Retain the historical default otherwise, though,
@@ -574,7 +584,7 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
       return;
     }
     ArgStringList TArgs;
-    TArgs.push_back(Output.getFilename());
+    TArgs.push_back(LinkOutput);
     TArgs.push_back("--asyncify");
     // Binaryen does not see a function's noinline, and LLVM has already
     // inlined what it chose to, so a second inliner would make noinline

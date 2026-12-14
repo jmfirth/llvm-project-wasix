@@ -1459,6 +1459,17 @@ static void readConfigs(opt::InputArgList &args) {
   ctx.arg.saveTemps = args.hasArg(OPT_save_temps);
   ctx.arg.searchPaths = args::getStrings(args, OPT_library_path);
   ctx.arg.shared = args.hasArg(OPT_shared);
+  // FIREBOX PATCH: in a Firebox Linux link the output's type is the last of
+  // -pie, -no-pie and -shared, as GNU ld takes it: `ld -pie -shared` makes a
+  // shared library and `ld -shared -pie` a PIE. The family's driver passes
+  // -pie for every program it links, as a Linux driver does, so a -shared
+  // that reaches only the linker (-Xlinker -shared, -Wl,-shared) comes after
+  // it and makes the library, where wasm-ld (and ELF lld) refused the pair.
+  if (args.hasArg(OPT_firebox_linux))
+    if (auto *a = args.getLastArg(OPT_pie, OPT_no_pie, OPT_shared)) {
+      ctx.arg.shared = a->getOption().matches(OPT_shared);
+      ctx.arg.pie = a->getOption().matches(OPT_pie);
+    }
   ctx.arg.shlibSigCheck = !args.hasArg(OPT_no_shlib_sigcheck);
   ctx.arg.stripAll = args.hasArg(OPT_strip_all);
   ctx.arg.stripDebug = args.hasArg(OPT_strip_debug);

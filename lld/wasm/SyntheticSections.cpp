@@ -830,8 +830,12 @@ void NameSection::writeBody() {
   {
     SubSection sub(WASM_NAMES_MODULE);
     StringRef moduleName = ctx.arg.soName;
+    // FIREBOX PATCH (firebox#PNT): a module linked to a temporary file is
+    // named for the file it is finally written to.
     if (ctx.arg.soName.empty())
-      moduleName = llvm::sys::path::filename(ctx.arg.outputFile);
+      moduleName = llvm::sys::path::filename(ctx.arg.fireboxOutputName.empty()
+                                                 ? ctx.arg.outputFile
+                                                 : ctx.arg.fireboxOutputName);
     writeStr(sub.os, moduleName, "module name");
     sub.writeTo(bodyOutputStream);
   }

@@ -323,6 +323,12 @@ def why_extract: JJ<"why-extract=">, HelpText<"Print to a file about why archive
 def firebox_linux: FF<"firebox-linux">, Flags<[HelpHidden]>,
   HelpText<"This is a Firebox Linux link: resolve symbols as ELF does, and a program's main as Linux does">;
 
+// FIREBOX PATCH (firebox#PNT): the clang driver links a module the fork
+// transform rewrites to a temporary file, and names the real output here.
+def firebox_output_name: JJ<"firebox-output-name=">, Flags<[HelpHidden]>,
+  MetaVarName<"<file>">,
+  HelpText<"The file -o's module is finally written to: its name is the name section's module name">;
+
 def firebox_refuse_legacy_members: JJ<"firebox-refuse-legacy-members=">,
   Flags<[HelpHidden]>, MetaVarName<"<sysroot>">,
   HelpText<"Fail on an archive member from a legacy-family library directory">;

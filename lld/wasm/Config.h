@@ -119,6 +119,8 @@ struct Config {
   llvm::StringRef mapFile;
   llvm::StringRef outputFile;
   llvm::StringRef soName;
+  // FIREBOX PATCH (firebox#PNT): --firebox-output-name.
+  llvm::StringRef fireboxOutputName;
   llvm::StringRef thinLTOCacheDir;
   llvm::StringRef thinLTOJobs;
   llvm::StringRef thinLTOIndexOnlyArg;

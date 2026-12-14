@@ -1427,6 +1427,7 @@ static void readConfigs(opt::InputArgList &args) {
 
   ctx.arg.sharedMemory = args.hasArg(OPT_shared_memory) || gnuShared || gnuPie;
   ctx.arg.soName = args.getLastArgValue(OPT_soname);
+  ctx.arg.fireboxOutputName = args.getLastArgValue(OPT_firebox_output_name);
   ctx.arg.importTable = args.hasArg(OPT_import_table);
   ctx.arg.importUndefined = args.hasArg(OPT_import_undefined);
   ctx.arg.ltoo = args::getInteger(args, OPT_lto_O, 2);

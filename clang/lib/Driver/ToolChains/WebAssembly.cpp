@@ -134,6 +134,36 @@ static bool fireboxLinuxForkTransform(const llvm::Triple &Triple,
   return true;
 }
 
+// Whether the output is a regular file, or a path the link creates one at:
+// one the fork transform can rewrite in place. A symlink is not (/dev/stdout
+// is one, to the stream), and nor is `-`.
+static bool fireboxLinuxOutputIsFile(StringRef Path) {
+  if (Path == "-")
+    return false;
+  llvm::sys::fs::file_status Status;
+  if (llvm::sys::fs::status(Path, Status, /*Follow=*/false))
+    return true; // Nothing there yet: the link creates a regular file.
+  return llvm::sys::fs::is_regular_file(Status);
+}
+
+// Whether the link strips all symbol information: the driver's -s, or the
+// linker's own -s / --strip-all through -Wl or -Xlinker, which GNU ld treats
+// the same. The fork transform must then strip as well: run with -g, Binaryen
+// writes a name section of its own, and the module would keep the
+// target_features section the link keeps for the transform. (-S /
+// --strip-debug removes only debug sections, which the link has done and the
+// transform does not bring back; the names stay, as GNU ld keeps the symtab.)
+static bool fireboxLinuxLinkStripsAll(const ArgList &Args) {
+  if (Args.hasArg(options::OPT_s))
+    return true;
+  for (const Arg *A :
+       Args.filtered(options::OPT_Wl_COMMA, options::OPT_Xlinker))
+    for (StringRef V : A->getValues())
+      if (V == "-s" || V == "--strip-all" || V == "-strip-all")
+        return true;
+  return false;
+}
+
 static bool isFireboxLinuxStatic(const ArgList &Args) {
   return Args.hasArg(options::OPT_static) &&
          !Args.hasArg(options::OPT_shared);
@@ -503,16 +533,22 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
 
   ToolChain.addProfileRTLibs(Args, CmdArgs);
 
-  // The file the linker writes. A module the fork transform rewrites for
-  // standard output (`-o -`) is linked to a temporary file, which the
-  // transform reads and writes out: linked straight to standard output, the
-  // transform would read its input from standard input and append a second
-  // module after the linker's, which no loader accepts.
+  // The file the linker writes. The fork transform rewrites a regular file
+  // in place: it reads all of it before it writes, and the file keeps the
+  // executable mode the linker gave it. Any other output (`-o -`,
+  // /dev/stdout, /dev/fd/N, a FIFO, a device) is linked to a temporary file,
+  // and the transform alone writes the output: linked to it, the transform
+  // would read standard input, or back the stream the linker wrote, and
+  // write a second module after the first, which no loader accepts.
+  // --firebox-output-name keeps the output's name as the name section's
+  // module name, as a direct link writes it.
   const char *LinkOutput = Output.getFilename();
-  if (fireboxLinuxForkTransform(ToolChain.getTriple(), Args) &&
-      StringRef(LinkOutput) == "-")
+  if (ForkTransform && !fireboxLinuxOutputIsFile(LinkOutput)) {
     LinkOutput = C.addTempFile(Args.MakeArgString(
         ToolChain.getDriver().GetTemporaryPath("link", "wasm")));
+    CmdArgs.push_back(Args.MakeArgString(Twine("--firebox-output-name=") +
+                                         Output.getFilename()));
+  }
   CmdArgs.push_back("-o");
   CmdArgs.push_back(LinkOutput);
 
@@ -548,7 +584,8 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
         CmdArgs.push_back(
             Args.MakeArgString(Twine("--export-if-defined=") + Name));
     // The transform reads the module's features from this section, which
-    // --strip-all would remove; under -s the transform strips it after.
+    // --strip-all would remove; under -s (or the linker's own --strip-all)
+    // the transform strips it after.
     CmdArgs.push_back("--keep-section=target_features");
   }
 
@@ -597,7 +634,7 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
       TArgs.push_back("--enable-memory64");
     // Keep the name section and DWARF the link produced, as wasm-opt -g
     // does, unless the link stripped them.
-    if (Args.hasArg(options::OPT_s))
+    if (fireboxLinuxLinkStripsAll(Args))
       TArgs.push_back("--strip-target-features");
     else
       TArgs.push_back("-g");

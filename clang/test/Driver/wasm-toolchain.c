@@ -679,13 +679,50 @@
 // RUN: %clang -### --target=wasm64-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_FORK_64 %s
 // FBX_FORK_64: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "--enable-memory64" "-g" "-o" "a.out"
-// A program for standard output (`-o -`) is linked to a temporary file, which
-// the transform reads and writes out: linked to standard output, the transform
-// would read standard input and append a second module.
+// An output that is not a regular file (`-o -`, /dev/stdout, /dev/fd/N, a
+// FIFO, a device) is linked to a temporary file, which the transform reads
+// and writes out: linked to the output, the transform would read back the
+// stream the linker wrote, or standard input, and append a second module.
+// The output's name stays the name section's module name. A regular file is
+// rewritten in place, so it keeps the linker's executable mode.
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -o - 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_FORK_STDOUT %s
-// FBX_FORK_STDOUT: wasm-ld{{.*}}" "-o" "[[TMP:[^"]*link-[^"]*\.wasm]]" "--keep-section=target_features"
+// FBX_FORK_STDOUT: wasm-ld{{.*}}" "--firebox-output-name=-" "-o" "[[TMP:[^"]*link-[^"]*\.wasm]]" "--keep-section=target_features"
 // FBX_FORK_STDOUT-NEXT: fbx-transform" "[[TMP]]" "--asyncify" "--no-inline=*" "-O2" "-g" "-o" "-"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -o /dev/stdout 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_DEVSTDOUT %s
+// FBX_FORK_DEVSTDOUT: wasm-ld{{.*}}" "--firebox-output-name=/dev/stdout" "-o" "[[TMP:[^"]*link-[^"]*\.wasm]]" "--keep-section=target_features"
+// FBX_FORK_DEVSTDOUT-NEXT: fbx-transform" "[[TMP]]" "--asyncify" "--no-inline=*" "-O2" "-g" "-o" "/dev/stdout"
+// RUN: rm -rf %t/fifo && mkfifo %t/fifo
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -o %t/fifo 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_FIFO %s
+// FBX_FORK_FIFO: wasm-ld{{.*}}" "--firebox-output-name=[[FIFO:[^"]*fifo]]" "-o" "[[TMP:[^"]*link-[^"]*\.wasm]]" "--keep-section=target_features"
+// FBX_FORK_FIFO-NEXT: fbx-transform" "[[TMP]]" "--asyncify" "--no-inline=*" "-O2" "-g" "-o" "[[FIFO]]"
+// RUN: rm -f %t/reg && touch %t/reg
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -o %t/reg 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_REG %s
+// FBX_FORK_REG-NOT: --firebox-output-name
+// FBX_FORK_REG: wasm-ld{{.*}}" "-o" "[[REG:[^"]*reg]]" "--keep-section=target_features"
+// FBX_FORK_REG-NEXT: fbx-transform" "[[REG]]" "--asyncify" "--no-inline=*" "-O2" "-g" "-o" "[[REG]]"
+// The linker's own --strip-all (-s), through -Wl or -Xlinker, strips as the
+// driver's -s does, so the transform strips too. -S / --strip-debug removes
+// only debug sections, and the transform keeps the names (-g).
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -Wl,--strip-all 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_STRIP %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -Wl,-s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_STRIP %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -Xlinker --strip-all 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_STRIP %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -Xlinker -s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_STRIP %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -Wl,-O1,-strip-all 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_STRIP %s
+// FBX_FORK_STRIP: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "--strip-target-features" "-o" "a.out"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -g -Wl,-S 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_STRIPDEBUG %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s -g -Xlinker --strip-debug 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_STRIPDEBUG %s
+// FBX_FORK_STRIPDEBUG: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "-g" "-o" "a.out"
 // -r makes no module, and a run that only asks wasm-ld its version writes none.
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -r %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_FORK_NONE %s

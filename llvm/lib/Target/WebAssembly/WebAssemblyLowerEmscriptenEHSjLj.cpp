@@ -841,7 +841,11 @@ void WebAssemblyLowerEmscriptenEHSjLj::replaceLongjmpWith(Function *LongjmpF,
   // cast its first argument (jmp_buf*) appropriately
   for (User *U : LongjmpF->users()) {
     auto *CI = dyn_cast<CallInst>(U);
-    if (CI && CI->getCalledFunction() == LongjmpF) {
+    // Autoconf's link check calls it as `char longjmp()`. Such a call has no
+    // arguments to pass on and a result somebody uses, so it goes with the
+    // function pointers below.
+    if (CI && CI->getCalledFunction() == LongjmpF && CI->arg_size() == 2 &&
+        CI->getType()->isVoidTy()) {
       IRB.SetInsertPoint(CI);
       Value *Env = nullptr;
       if (NewF == EmLongjmpF)

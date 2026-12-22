@@ -357,23 +357,55 @@
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_PIE %s
 // FBX_PIE: "-cc1" {{.*}} "-pic-level" "2" "-pic-is-pie" {{.*}} "-target-feature" "+atomics" {{.*}} "-o" "[[temp:[^"]*]]"
-// FBX_PIE: wasm-ld{{.*}}" "-m" "wasm32" "-pie" "--experimental-pic" "--firebox-linux" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "--export-dynamic" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox" "Scrt1.o" "[[temp]]" "--shared-memory" "-lc" "{{.*[/\\]}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
+// FBX_PIE: wasm-ld{{.*}}" "-m" "wasm32" "-pie" "--experimental-pic" "--firebox-linux" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "--export-dynamic" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox" "-L[[SYSROOT]]/lib" "Scrt1.o" "[[temp]]" "--shared-memory" "-lc" "{{.*[/\\]}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
 // FBX_PIE-NOT: libc.musl
 // FBX_PIE-NOT: "-lc"
 // FBX_PIE-NOT: "-lpthread"
 // FBX_PIE-NOT: --table-base
 // FBX_PIE-NOT: --export-table
 
-// A non-PIE main fixes its table base past SIG_DFL/SIG_IGN/SIG_HOLD.
-// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -no-pie %s 2>&1 \
+// -no-pie links the same program (firebox#KGC): the loader supplies its memory
+// and table and puts it at an address the program itself fixes. -fno-pie code
+// is compiled relocatable for it, except for a -static link.
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -no-pie -fno-pie -static-libgcc -march=native -mtune=native %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_NOPIE %s
-// FBX_NOPIE: wasm-ld{{.*}}" "-m" "wasm32" "--table-base=3" "--firebox-linux" {{.*}} "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "crt1.o" "{{[^"]*}}" "--shared-memory" "-lc"
-// FBX_NOPIE-NOT: "-pie"
+// FBX_NOPIE-NOT: warning:
+// FBX_NOPIE: "-cc1" {{.*}} "-pic-level" "2" "-pic-is-pie"
+// FBX_NOPIE: wasm-ld{{.*}}" "-m" "wasm32" "-pie" "--experimental-pic" "--firebox-linux" {{.*}} "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" {{.*}} "Scrt1.o" "{{[^"]*}}" "--shared-memory" "-lc"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -static -fno-pie -no-pie %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_STATIC_NOPIE %s
+// FBX_STATIC_NOPIE: "-cc1" {{.*}} "-mrelocation-model" "static"
+// FBX_STATIC_NOPIE: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3"
+
+// Any other processor is one this machine is not.
+// RUN: not %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -march=x86-64 %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_MARCH %s
+// FBX_MARCH: error: unsupported option '-march=' for target 'wasm32-unknown-linux-muslfirebox'
+
+// The search order is a Linux driver's (firebox#J2N): headers from /usr/local
+// before /usr; libraries from the multiarch directory, then /usr, then
+// /usr/local, with lib64 for a 64-bit link only.
+// RUN: rm -rf %t.root && mkdir -p %t.root/usr/include %t.root/usr/local/include %t.root/usr/local/lib %t.root/usr/local/lib64
+// RUN: mkdir -p %t.root/usr/lib/wasm32-linux-muslfirebox %t.root/usr/lib/wasm64-linux-muslfirebox
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t.root %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_LOCAL %s
+// FBX_LOCAL: "-internal-isystem" "[[R:[^"]*]]/usr/local/include" "-internal-isystem" "[[R]]/usr/include"
+// FBX_LOCAL: "-L[[R]]/usr/lib/wasm32-linux-muslfirebox" "-L[[R]]/usr/lib" "-L[[R]]/usr/local/lib" "Scrt1.o"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox -m64 --sysroot=%t.root %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_LOCAL64 %s
+// FBX_LOCAL64: "-m" "wasm64"
+// FBX_LOCAL64-SAME: "-L[[R:[^"]*]]/usr/lib/wasm64-linux-muslfirebox" "-L[[R]]/usr/lib" "-L[[R]]/usr/local/lib64" "-L[[R]]/usr/local/lib" "Scrt1.o"
+
+// -static-libstdc++ takes the C++ runtime's archives and nothing else's
+// (firebox#Q59).
+// RUN: %clangxx -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -static-libstdc++ %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_STATICCXX %s
+// FBX_STATICCXX: "-Bstatic" "-lc++" {{.*}}"-Bdynamic" {{.*}}"-lc"
 
 // A shared object links no start file and names the provider once.
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -shared %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_SHARED %s
-// FBX_SHARED: wasm-ld{{.*}}" "-m" "wasm32" "--experimental-pic" "--firebox-linux" "--unresolved-symbols=import-dynamic" "--export-if-defined=__tls_size" "--export-if-defined=__tls_align" "--export-if-defined=__tls_base" "--export-if-defined=__wasm_init_tls" "--export-if-defined=__wasm_apply_tls_relocs" "--export-if-defined=__wasm_apply_data_relocs" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "-shared" "{{[^"]*}}" "--shared-memory" "-lc" "{{.*}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
+// FBX_SHARED: wasm-ld{{.*}}" "-m" "wasm32" "--experimental-pic" "--firebox-linux" "--unresolved-symbols=import-dynamic" "--export-if-defined=__tls_size" "--export-if-defined=__tls_align" "--export-if-defined=__tls_base" "--export-if-defined=__wasm_init_tls" "--export-if-defined=__wasm_apply_tls_relocs" "--export-if-defined=__wasm_apply_data_relocs" "-L{{[^"]*}}/lib/wasm32-linux-muslfirebox" "-L{{[^"]*}}/lib" "-shared" "{{[^"]*}}" "--shared-memory" "-lc" "{{.*}}libclang_rt.builtins{{.*}}.a" "-o" "a.out"
 // FBX_SHARED-NOT: crt1
 // FBX_SHARED-NOT: --table-base
 // FBX_SHARED-NOT: --entry
@@ -411,7 +443,7 @@
 // RUN: touch %t/lib/wasm32-linux-muslfirebox/static/crt1.o
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -static %s -lc 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_STATIC %s
-// FBX_STATIC: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3" "--firebox-linux" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "-z" "stack-size=8388608" "--export-table" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/static" "-L[[SYSROOT]]/lib/wasm32-linux-muslfirebox" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/crt1.o" {{.*}} "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/libc.a"
+// FBX_STATIC: wasm-ld{{.*}}" "-m" "wasm32" "-static" "--table-base=3" "--firebox-linux" {{.*}} "--import-memory" "--max-memory=4294967296" "--export-if-defined=__main_argc_argv" "-z" "stack-size=8388608" "--export-table" "-L[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/static" "-L[[SYSROOT]]/lib/wasm32-linux-muslfirebox" "-L[[SYSROOT]]/lib" "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/crt1.o" {{.*}} "[[SYSROOT]]/lib/wasm32-linux-muslfirebox/static/libc.a"
 // FBX_STATIC-NOT: libc.musl
 // FBX_STATIC-NOT: "-lc"
 // FBX_STATIC-NOT: libc.a"
@@ -483,7 +515,7 @@
 // FBX_STUB_SHARED: wasm-ld{{.*}}" "-shared" {{.*}} "{{[^"]*}}/lib/wasm32-linux-muslfirebox/firebox-loader.stub" "--shared-memory" "-lc"
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -no-pie %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_STUB_NOPIE %s
-// FBX_STUB_NOPIE: wasm-ld{{.*}}" "crt1.o" "{{[^"]*}}" "[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/firebox-loader.stub"
+// FBX_STUB_NOPIE: wasm-ld{{.*}}" "Scrt1.o" "{{[^"]*}}" "[[SYSROOT:[^"]*]]/lib/wasm32-linux-muslfirebox/firebox-loader.stub"
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -shared -nostdlib %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_STUB_NOSTD %s
 // RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -nodefaultlibs %s 2>&1 \

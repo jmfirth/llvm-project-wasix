@@ -102,7 +102,9 @@ static const char *fireboxLinuxProvider(const llvm::Triple &Triple) {
 // there wins over the dynamic one of the same name.
 static std::string fireboxLinuxStaticLibDir(StringRef SysRoot,
                                             StringRef MultiarchTriple) {
-  return (SysRoot + "/lib/" + MultiarchTriple + "/static").str();
+  std::string Leaf = ("/lib/" + MultiarchTriple + "/static").str();
+  std::string UnderUsr = (SysRoot + "/usr" + Leaf).str();
+  return llvm::sys::fs::exists(UnderUsr) ? UnderUsr : (SysRoot + Leaf).str();
 }
 
 // Firebox Linux (firebox#TZZ): every module the driver links can fork, as on
@@ -162,6 +164,39 @@ static bool fireboxLinuxLinkStripsAll(const ArgList &Args) {
       if (V == "-s" || V == "--strip-all" || V == "-strip-all")
         return true;
   return false;
+}
+
+// The directories a Firebox Linux link searches, in order. The sysroot may be
+// the root of a Linux tree (as on Linux: `/` when none is given) or its /usr
+// (`--sysroot=/usr`, and the family's own sysroots, which hold include/ and
+// lib/ directly), so each directory is looked for under both and only one
+// that exists is named. lib64 is where CMake installs a 64-bit library on a
+// Linux that is not Debian, Alpine or Arch.
+static SmallVector<std::string, 8>
+fireboxLinuxLibDirs(const Driver &D, const llvm::Triple &Triple,
+                    StringRef SysRoot, StringRef MultiarchTriple) {
+  SmallVector<std::string, 8> Dirs;
+  auto Add = [&](StringRef Prefix) {
+    SmallVector<std::string, 3> Leaves = {("/lib/" + MultiarchTriple).str()};
+    if (Triple.isArch64Bit())
+      Leaves.push_back("/lib64");
+    Leaves.push_back("/lib");
+    for (const std::string &Leaf : Leaves) {
+      std::string Dir = (SysRoot + Prefix + Leaf).str();
+      if (D.getVFS().exists(Dir) && !llvm::is_contained(Dirs, Dir))
+        Dirs.push_back(Dir);
+    }
+  };
+  Add("");
+  Add("/usr");
+  Add("/local");
+  Add("/usr/local");
+  // The multiarch directory is named even when it is absent, so that what a
+  // broken sysroot lacks shows on the link line.
+  std::string Multiarch = (SysRoot + "/lib/" + MultiarchTriple).str();
+  if (Dirs.empty())
+    Dirs.push_back(Multiarch);
+  return Dirs;
 }
 
 static bool isFireboxLinuxStatic(const ArgList &Args) {
@@ -298,10 +333,18 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   const bool IsShared = Args.hasArg(options::OPT_shared);
   const bool IsRelocatable = Args.hasArg(options::OPT_r);
   const bool IsStatic = IsFireboxLinux && isFireboxLinuxStatic(Args);
-  const bool IsPIE = IsFireboxLinux && !IsShared && !IsStatic &&
-                     !IsRelocatable &&
-                     Args.hasFlag(options::OPT_pie, options::OPT_no_pie,
-                                  ToolChain.isPIEDefault(Args));
+  // Every dynamic program is a PIE, -no-pie or not (firebox#KGC): the loader
+  // supplies its memory, table and stack, and places it at an address the
+  // program itself fixes (its data alignment), so a -no-pie program has the
+  // constant addresses it asked for.
+  const bool IsPIE =
+      IsFireboxLinux && !IsShared && !IsStatic && !IsRelocatable;
+  if (IsFireboxLinux) {
+    Args.claimAllArgs(options::OPT_pie, options::OPT_no_pie);
+    // compiler-rt is always linked statically (as with -rtlib=compiler-rt on
+    // any Linux), and it is this family's libgcc.
+    Args.claimAllArgs(options::OPT_static_libgcc, options::OPT_shared_libgcc);
+  }
   const bool ForkTransform =
       fireboxLinuxForkTransform(ToolChain.getTriple(), Args);
   if (IsFireboxLinux) {
@@ -721,7 +764,14 @@ WebAssembly::WebAssembly(const Driver &D, const llvm::Triple &Triple,
     if (Triple.isFireboxLinux() && isFireboxLinuxStatic(Args))
       getFilePaths().push_back(
           fireboxLinuxStaticLibDir(SysRoot, MultiarchTriple));
-    getFilePaths().push_back(SysRoot + "/lib/" + MultiarchTriple);
+    if (Triple.isFireboxLinux())
+      // The Linux driver's order, multiarch first in each directory, and after
+      // them /usr/local, where `make install` puts a library (firebox#J2N).
+      for (const std::string &Dir : fireboxLinuxLibDirs(D, Triple, SysRoot,
+                                                        MultiarchTriple))
+        getFilePaths().push_back(Dir);
+    else
+      getFilePaths().push_back(SysRoot + "/lib/" + MultiarchTriple);
   }
 
   if (getTriple().getOS() == llvm::Triple::WASI) {
@@ -762,6 +812,14 @@ bool WebAssembly::HasNativeLLVMSupport() const { return true; }
 void WebAssembly::addClangTargetOptions(const ArgList &DriverArgs,
                                         ArgStringList &CC1Args,
                                         Action::OffloadKind) const {
+  // Firebox Linux: a build may ask for this machine's processor, as on any
+  // Linux. There is one, and it is the default.
+  if (getTriple().isFireboxLinux())
+    for (const Arg *A :
+         DriverArgs.filtered(options::OPT_march_EQ, options::OPT_mtune_EQ))
+      if (StringRef(A->getValue()) == "native")
+        A->claim();
+
   if (!DriverArgs.hasFlag(options::OPT_fuse_init_array,
                           options::OPT_fno_use_init_array, true))
     CC1Args.push_back("-fno-use-init-array");
@@ -999,6 +1057,22 @@ void WebAssembly::AddClangSystemIncludeArgs(const ArgList &DriverArgs,
     return;
   }
 
+  // Firebox Linux: a Linux driver's order, /usr/local before /usr, and each
+  // under the two forms of sysroot fireboxLinuxLibDirs describes
+  // (firebox#J2N).
+  if (getTriple().isFireboxLinux()) {
+    const std::string MultiarchTriple =
+        getMultiarchTriple(D, getTriple(), D.SysRoot);
+    for (StringRef Prefix : {"/usr/local", "/local", "/usr", ""})
+      for (const std::string &Leaf :
+           {"/include/" + MultiarchTriple, std::string("/include")}) {
+        std::string Dir = D.SysRoot + Prefix.str() + Leaf;
+        if (D.getVFS().exists(Dir))
+          addSystemInclude(DriverArgs, CC1Args, Dir);
+      }
+    return;
+  }
+
   if (getTriple().getOS() != llvm::Triple::UnknownOS) {
     const std::string MultiarchTriple =
         getMultiarchTriple(D, getTriple(), D.SysRoot);
@@ -1027,6 +1101,14 @@ void WebAssembly::AddClangCXXStdlibIncludeArgs(const ArgList &DriverArgs,
 void WebAssembly::AddCXXStdlibLibArgs(const llvm::opt::ArgList &Args,
                                       llvm::opt::ArgStringList &CmdArgs) const {
 
+  // -static-libstdc++ links the C++ runtime from its archives, as the GNU
+  // driver does (firebox#Q59). A -static link has nothing dynamic to return to.
+  const bool StaticCXX = getTriple().isFireboxLinux() &&
+                         Args.hasArg(options::OPT_static_libstdcxx) &&
+                         !Args.hasArg(options::OPT_static);
+  if (StaticCXX)
+    CmdArgs.push_back("-Bstatic");
+
   switch (GetCXXStdlibType(Args)) {
   case ToolChain::CST_Libcxx:
     CmdArgs.push_back("-lc++");
@@ -1044,6 +1126,8 @@ void WebAssembly::AddCXXStdlibLibArgs(const llvm::opt::ArgList &Args,
     CmdArgs.push_back("-lstdc++");
     break;
   }
+  if (StaticCXX)
+    CmdArgs.push_back("-Bdynamic");
 }
 
 SanitizerMask WebAssembly::getSupportedSanitizers() const {
@@ -1085,10 +1169,15 @@ void WebAssembly::addLibCxxIncludePaths(
   // family's. The C headers' generic /usr/include is still searched
   // (AddClangSystemIncludeArgs), because the Linux uapi lives there.
   if (getTriple().isFireboxLinux()) {
-    std::string TargetLib = LibPath + "/" + MultiarchTriple;
-    std::string Version = detectLibcxxVersion(TargetLib);
-    if (!Version.empty())
+    for (StringRef Usr : {"/usr", ""}) {
+      std::string TargetLib =
+          SysRoot + Usr.str() + "/include/" + MultiarchTriple;
+      std::string Version = detectLibcxxVersion(TargetLib);
+      if (Version.empty())
+        continue;
       addSystemInclude(DriverArgs, CC1Args, TargetLib + "/c++/" + Version);
+      break;
+    }
     return;
   }
 

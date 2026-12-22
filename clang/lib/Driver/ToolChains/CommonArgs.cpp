@@ -2055,6 +2055,11 @@ tools::ParsePICArgs(const ToolChain &ToolChain, const ArgList &Args) {
             O.matches(options::OPT_fPIE) || O.matches(options::OPT_fPIC);
       } else {
         PIE = PIC = false;
+        // Firebox Linux (firebox#KGC): every dynamic program is relocated by
+        // the loader, so there is no other program for -fno-pie code to go
+        // in, and wasm-ld refuses it in one. Only -static links such code.
+        if (Triple.isFireboxLinux() && !Args.hasArg(options::OPT_static))
+          PIE = PIC = IsPICLevelTwo = true;
         if (EffectiveTriple.isPS()) {
           Arg *ModelArg = Args.getLastArg(options::OPT_mcmodel_EQ);
           StringRef Model = ModelArg ? ModelArg->getValue() : "";

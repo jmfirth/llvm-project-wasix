@@ -142,6 +142,9 @@ public:
   // `firebox.soname` custom section wasm-ld's -soname writes (see lld's
   // SharedFile::neededName). Empty when the module has none.
   StringRef fireboxSoname() const { return FireboxSoname; }
+  // FIREBOX PATCH (firebox#B16): the module name of the name section, which a
+  // Firebox Linux shared library's SONAME is.
+  StringRef fireboxModuleName() const { return FireboxModuleName; }
   const wasm::WasmProducerInfo &getProducerInfo() const { return ProducerInfo; }
   ArrayRef<wasm::WasmFeatureEntry> getTargetFeatures() const {
     return TargetFeatures;
@@ -319,6 +322,7 @@ private:
   uint32_t GlobalSection = 0;
   uint32_t TableSection = 0;
   StringRef FireboxSoname; // FIREBOX PATCH (firebox#CTX, #1EE): kept last
+  StringRef FireboxModuleName; // FIREBOX PATCH (firebox#B16): kept last
 };
 
 class WasmSectionOrderChecker {

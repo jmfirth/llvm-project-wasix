@@ -827,7 +827,8 @@ void SonameSection::writeBody() {
 
 // Create the custom "name" section containing debug symbol names.
 void NameSection::writeBody() {
-  {
+  // FIREBOX PATCH (firebox#B16): see hasSoname.
+  if (!ctx.arg.fireboxLinux || !ctx.arg.shared || hasSoname()) {
     SubSection sub(WASM_NAMES_MODULE);
     StringRef moduleName = ctx.arg.soName;
     // FIREBOX PATCH (firebox#PNT): a module linked to a temporary file is
@@ -839,6 +840,8 @@ void NameSection::writeBody() {
     writeStr(sub.os, moduleName, "module name");
     sub.writeTo(bodyOutputStream);
   }
+  if (ctx.arg.stripAll && !ctx.arg.keepSections.count(name))
+    return;
 
   unsigned count = numNamedFunctions();
   if (count) {

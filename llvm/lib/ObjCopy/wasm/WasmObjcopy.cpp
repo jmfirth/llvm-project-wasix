@@ -13,6 +13,7 @@
 #include "llvm/ObjCopy/CommonConfig.h"
 #include "llvm/Support/Errc.h"
 #include "llvm/Support/FileOutputBuffer.h"
+#include "llvm/Support/LEB128.h"
 
 namespace llvm {
 namespace objcopy {
@@ -57,6 +58,29 @@ static Error dumpSectionToFile(StringRef SecName, StringRef Filename,
                          "section '%s' not found", SecName.str().c_str());
 }
 
+// FIREBOX PATCH (firebox#B16): the module name of a shared library is its
+// SONAME, linking semantics that a strip must keep, as ELF strip keeps
+// .dynamic. Cut a name section down to that name.
+static bool keepModuleName(Object &Obj) {
+  if (Obj.Sections.empty() || Obj.Sections.front().Name != "dylink.0")
+    return false;
+  for (Section &Sec : Obj.Sections) {
+    if (!isNameSection(Sec) || Sec.Contents.empty() ||
+        Sec.Contents[0] != llvm::wasm::WASM_NAMES_MODULE)
+      continue;
+    unsigned N = 0;
+    const char *Err = nullptr;
+    const uint8_t *P = Sec.Contents.data();
+    uint64_t Size =
+        decodeULEB128(P + 1, &N, P + Sec.Contents.size(), &Err);
+    if (Err || Size > Sec.Contents.size() - 1 - N)
+      return false;
+    Sec.Contents = Sec.Contents.take_front(1 + N + Size);
+    return true;
+  }
+  return false;
+}
+
 static void removeSections(const CommonConfig &Config, Object &Obj) {
   SectionPred RemovePred = [](const Section &) { return false; };
 
@@ -74,9 +98,10 @@ static void removeSections(const CommonConfig &Config, Object &Obj) {
   }
 
   if (Config.StripAll) {
-    RemovePred = [RemovePred](const Section &Sec) {
+    bool KeepName = keepModuleName(Obj);
+    RemovePred = [RemovePred, KeepName](const Section &Sec) {
       return RemovePred(Sec) || isDebugSection(Sec) || isLinkerSection(Sec) ||
-             isNameSection(Sec) || isCommentSection(Sec);
+             (isNameSection(Sec) && !KeepName) || isCommentSection(Sec);
     };
   }
 

@@ -417,8 +417,17 @@ void WasmObjectFile::markFireboxHostOnlyExportsLocal() {
                          ? sys::path::filename(getFileName())
                          : FireboxSoname;
   if (!wasm::isFireboxLinuxProvider(Soname) &&
+      !wasm::isFireboxLinuxProvider(FireboxModuleName) &&
       llvm::none_of(DylinkInfo.Needed, wasm::isFireboxLinuxProvider))
     return;
+  // The SONAME of a Linux shared library is its module name (firebox#B16). A
+  // program's module name is not one.
+  if (FireboxSoname.empty() && HasDylinkSection &&
+      llvm::none_of(Symbols, [](const WasmSymbol &Sym) {
+        return Sym.isDefined() && (Sym.Info.Name == "__main_argc_argv" ||
+                                   Sym.Info.Name == "_start");
+      }))
+    FireboxSoname = FireboxModuleName;
   for (WasmSymbol &Sym : Symbols)
     if (Sym.isDefined() && wasm::isFireboxHostOnlyExport(Sym.Info.Name))
       Sym.Info.Flags |= wasm::WASM_SYMBOL_BINDING_LOCAL;
@@ -650,6 +659,9 @@ Error WasmObjectFile::parseNameSection(ReadContext &Ctx) {
     const uint8_t *SubSectionEnd = Ctx.Ptr + Size;
 
     switch (Type) {
+    case wasm::WASM_NAMES_MODULE:
+      FireboxModuleName = readString(Ctx);
+      break;
     case wasm::WASM_NAMES_FUNCTION:
     case wasm::WASM_NAMES_GLOBAL:
     case wasm::WASM_NAMES_DATA_SEGMENT: {

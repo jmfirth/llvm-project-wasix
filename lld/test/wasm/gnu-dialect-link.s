@@ -81,10 +81,17 @@
 # NOSTUB: undefined symbol: __c_longjmp
 # RUN: mv %t/stub.away %t/root/usr/lib/wasm32-linux-muslfirebox/firebox-loader.stub
 
-## -no-pie keeps wasm-ld's non-PIC executable (no memory import); a -r link
+## -no-pie links the program -pie does (firebox#KGC): the loader supplies its
+## memory and places it at an address the program itself fixes.
+# RUN: cp %t/prog.wasm %t/pie.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie --sysroot=%t/root \
+# RUN:   %t/scrt1.o %t/main.o %t/helper.o -lc -o %t/prog.wasm
+# RUN: cmp %t/pie.wasm %t/prog.wasm
+
+## -static keeps wasm-ld's non-PIC executable (no memory import); a -r link
 ## makes no module and is not transformed; nor is an output that is not a
 ## regular file; -s strips the features section after the transform.
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/helper.o -o %t/nopie.wasm --no-entry --export=helper
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/helper.o -o %t/nopie.wasm --no-entry --export=helper
 # RUN: obj2yaml %t/nopie.wasm | FileCheck %s --check-prefix=NOPIE
 # NOPIE-NOT: Field:           memory
 # NOPIE:     - Type:            MEMORY

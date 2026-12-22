@@ -89,17 +89,37 @@ d:
 # RUN: %t/wasm32-unknown-linux-muslfirebox-ld --sysroot=%t/root -shared %t/a.o -L%t/L -lm -o %t/f.so --verbose 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=LFIRST
 # LFIRST: Loading: {{.*}}L/libm.a
-## Only the family's multiarch dirs: a library only in <root>/usr/lib (the
-## legacy family's) is not found, nor is one of the other width.
+## After the multiarch directories, the plain ones, /usr/local's too
+## (firebox#J2N): GNU ld's defaults.
+# RUN: mkdir -p %t/root/usr/local/lib
 # RUN: mv %t/root/usr/lib/wasm32-linux-muslfirebox/libm.a %t/root/usr/lib/libm.a
-# RUN: not %t/wasm32-unknown-linux-muslfirebox-ld --sysroot=%t/root -shared %t/a.o -lm -o %t/f.so 2>&1 \
+# RUN: %t/wasm32-unknown-linux-muslfirebox-ld --sysroot=%t/root -shared %t/a.o -lm -o %t/f.so --verbose 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=LPLAIN
+# LPLAIN: Loading: {{.*}}root/usr/lib/libm.a
+# RUN: mv %t/root/usr/lib/libm.a %t/root/usr/local/lib/libm.a
+# RUN: %t/wasm32-unknown-linux-muslfirebox-ld --sysroot=%t/root -shared %t/a.o -lm -o %t/f.so --verbose 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=LLOCAL
+# LLOCAL: Loading: {{.*}}root/usr/local/lib/libm.a
+## -nostdlib leaves them all out.
+# RUN: not %t/wasm32-unknown-linux-muslfirebox-ld -nostdlib --sysroot=%t/root -shared %t/a.o -lm -o %t/f.so 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=NOLM
-# RUN: cp %t/root/usr/lib/libm.a %t/root/usr/lib/wasm64-linux-muslfirebox/libm.a
+## A shared library of the legacy family is passed over, and the search goes
+## on (firebox#QET), as ELF ld passes over a library of another machine.
+# RUN: mv %t/root/usr/local/lib/libm.a %t/root/usr/lib/libm.a
+# RUN: wasm-ld -shared --experimental-pic %t/lm.o -o %t/libc.so
+# RUN: wasm-ld -shared --experimental-pic %t/lm.o %t/libc.so -o %t/root/usr/local/lib/libm.so
+# RUN: %t/wasm32-unknown-linux-muslfirebox-ld --sysroot=%t/root -shared %t/a.o -lm -o %t/f.so --verbose 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=LEGACY
+# LEGACY: skipping {{.*}}root/usr/local/lib/libm.so: a library of the legacy libc family
+# LEGACY: Loading: {{.*}}root/usr/lib/libm.a
+# RUN: rm %t/root/usr/local/lib/libm.so
+## One of the other width only is not found.
+# RUN: mv %t/root/usr/lib/libm.a %t/root/usr/lib/wasm64-linux-muslfirebox/libm.a
 # RUN: not %t/wasm32-unknown-linux-muslfirebox-ld --sysroot=%t/root -shared %t/a.o -lm -o %t/f.so 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=NOLM
 # NOLM: unable to find library -lm
 ## Plain wasm-ld has no default directories.
-# RUN: mv %t/root/usr/lib/libm.a %t/root/usr/lib/wasm32-linux-muslfirebox/libm.a
+# RUN: cp %t/root/usr/lib/wasm64-linux-muslfirebox/libm.a %t/root/usr/lib/wasm32-linux-muslfirebox/libm.a
 # RUN: not wasm-ld --sysroot=%t/root -shared --experimental-pic --shared-memory --unresolved-symbols=import-dynamic %t/a.o -lm -o %t/f.so 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=NOLM
 

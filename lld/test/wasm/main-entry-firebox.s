@@ -53,16 +53,16 @@
 
 ## Only `main` is defined (Rust's shape): __main_argc_argv is synthesized and
 ## calls it with the start file's arguments.
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/foreign.o -o %t/foreign.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/foreign.o -o %t/foreign.wasm
 # RUN: obj2yaml %t/foreign.wasm | FileCheck %s --check-prefix=FORWARD
 # FORWARD: Body: 2000200110{{[0-9A-F][0-9A-F]}}0B
 # FORWARD: Name: 'main_adapter:__main_argc_argv'
 
 ## A weak C main's thunk beside a strong `main` with none, in both orders: the
 ## strong main runs, through a synthesized __main_argc_argv.
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/weakthunk.o %t/foreign.o -o %t/wf.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/weakthunk.o %t/foreign.o -o %t/wf.wasm
 # RUN: obj2yaml %t/wf.wasm | FileCheck %s --check-prefixes=FORWARD,NOWEAK
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/foreign.o %t/weakthunk.o -o %t/fw.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/foreign.o %t/weakthunk.o -o %t/fw.wasm
 # RUN: obj2yaml %t/fw.wasm | FileCheck %s --check-prefixes=FORWARD,NOWEAK
 ## Neither weak body (i32.const 98, 99) is reached, so both are collected.
 # NOWEAK-NOT: Body: 41E2000B
@@ -70,7 +70,7 @@
 
 ## `char main(void)` (no parameters) beside the weak thunk: the arguments are
 ## dropped.
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/weakthunk.o %t/charmain.o -o %t/wc.wasm 2>&1 | FileCheck %s --check-prefix=MISMATCH
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/weakthunk.o %t/charmain.o -o %t/wc.wasm 2>&1 | FileCheck %s --check-prefix=MISMATCH
 # RUN: obj2yaml %t/wc.wasm | FileCheck %s --check-prefixes=DROP,NOWEAK
 # MISMATCH: warning: function signature mismatch: main
 # DROP: Body: 10{{[0-9A-F][0-9A-F]}}0B
@@ -80,23 +80,23 @@
 ## supplies environ) is refused: the adapter would pass it a NULL
 ## environment, where Linux passes the real one.
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown %t/envpmain.s -o %t/envpmain.o
-# RUN: not %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/envpmain.o -o %t/envp.wasm 2>&1 | FileCheck %s --check-prefix=ENVP
+# RUN: not %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/envpmain.o -o %t/envp.wasm 2>&1 | FileCheck %s --check-prefix=ENVP
 # ENVP: error: main in {{.*}}envpmain.o has signature (i32, i32, i32) -> i32: the start file passes it argc and argv only
 
 ## A weak `main` beside a strong __main_argc_argv (a C main(int, char **)): a
 ## call to `main` by name reaches the strong one.
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/weakthunk.o %t/argv.o --export=main -o %t/wa.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/weakthunk.o %t/argv.o --export=main -o %t/wa.wasm
 # RUN: obj2yaml %t/wa.wasm | FileCheck %s --check-prefix=BYNAME
 # BYNAME: Name: 'main_adapter:main'
 
 ## Two strong mains of different shapes in different files are a duplicate.
-# RUN: not %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/one.o %t/foreign.o -o %t/dup1.wasm 2>&1 | FileCheck %s --check-prefix=DUP
-# RUN: not %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/argv.o %t/foreign.o -o %t/dup2.wasm 2>&1 | FileCheck %s --check-prefix=DUP
+# RUN: not %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/one.o %t/foreign.o -o %t/dup1.wasm 2>&1 | FileCheck %s --check-prefix=DUP
+# RUN: not %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/argv.o %t/foreign.o -o %t/dup2.wasm 2>&1 | FileCheck %s --check-prefix=DUP
 # DUP: error: duplicate symbol: main
 
 ## A strong main and a caller of `main` by name of its signature, beside a
 ## weak main of another signature: the caller reaches the strong main.
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/weakthunk.o %t/one.o %t/caller.o --export=call_main -o %t/caller.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/weakthunk.o %t/one.o %t/caller.o --export=call_main -o %t/caller.wasm
 # RUN: obj2yaml %t/caller.wasm | FileCheck %s --check-prefix=CALLER
 ## Neither weak body (i32.const 98, 99) is reached.
 # CALLER-NOT: Body: 41E2000B
@@ -108,32 +108,32 @@
 ## names and nothing is adapted: its thunk calls its weak main (i32.const
 ## 98); linked second, its __main_argc_argv gives way to an adapter that
 ## calls the weak foreign main (i32.const 44).
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/weakthunk.o %t/weakforeign.o -o %t/ww.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/weakthunk.o %t/weakforeign.o -o %t/ww.wasm
 # RUN: obj2yaml %t/ww.wasm | FileCheck %s --check-prefix=WEAKFIRST
 # WEAKFIRST: Body: 41E2000B
 # WEAKFIRST-NOT: main_adapter
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/weakforeign.o %t/weakthunk.o -o %t/ww2.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/weakforeign.o %t/weakthunk.o -o %t/ww2.wasm
 # RUN: obj2yaml %t/ww2.wasm | FileCheck %s --check-prefixes=FORWARD,NOWEAK
 
 ## An archive's main(int, char **) (it defines only __main_argc_argv) is not
 ## extracted for a program that defines `main`, as crt1's reference to `main`
 ## does not extract it on Linux. Ahead of the program's main it is extracted,
 ## and the two are a duplicate, as on Linux.
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/foreign.o %t/libargv.a -o %t/fa.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/foreign.o %t/libargv.a -o %t/fa.wasm
 # RUN: obj2yaml %t/fa.wasm | FileCheck %s --check-prefix=FORWARD
-# RUN: not %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/libargv.a %t/foreign.o -o %t/af.wasm 2>&1 | FileCheck %s --check-prefix=DUP
+# RUN: not %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/libargv.a %t/foreign.o -o %t/af.wasm 2>&1 | FileCheck %s --check-prefix=DUP
 
 ## Under LTO, the weak C main(void) and its thunk beside a strong `char main(void)`,
 ## all bitcode, so after LTO both could sit in one object. The thunk is
 ## dropped, and __main_argc_argv calls the strong main (i32.const 7).
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/weakthunk.bc %t/charmain.bc -o %t/lto.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/weakthunk.bc %t/charmain.bc -o %t/lto.wasm
 # RUN: obj2yaml %t/lto.wasm | FileCheck %s --check-prefixes=LTO
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/charmain.bc %t/weakthunk.bc -o %t/lto2.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/charmain.bc %t/weakthunk.bc -o %t/lto2.wasm
 # RUN: obj2yaml %t/lto2.wasm | FileCheck %s --check-prefixes=LTO
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/weakthunk.thin.bc %t/charmain.thin.bc -o %t/thin.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/weakthunk.thin.bc %t/charmain.thin.bc -o %t/thin.wasm
 # RUN: obj2yaml %t/thin.wasm | FileCheck %s --check-prefixes=LTO
 ## And beside an object's strong main(argc, argv).
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/weakthunk.bc %t/foreign.o -o %t/ltof.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/weakthunk.bc %t/foreign.o -o %t/ltof.wasm
 # RUN: obj2yaml %t/ltof.wasm | FileCheck %s --check-prefixes=FORWARD,NOWEAK
 # LTO-NOT: Body: 41E2000B
 # LTO: Body: 41070B
@@ -142,7 +142,7 @@
 
 ## An archive member that defines only `main` is extracted when the program
 ## defines no main, as crt1's reference to `main` extracts it on Linux.
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/start.o %t/libmain.a -o %t/ar.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/start.o %t/libmain.a -o %t/ar.wasm
 # RUN: obj2yaml %t/ar.wasm | FileCheck %s --check-prefix=FORWARD
 
 ## The start file's mark makes a link a family program's under any linker
@@ -152,7 +152,7 @@
 # RUN: obj2yaml %t/mark.wasm | FileCheck %s --check-prefix=FORWARD
 # RUN: wasm-ld %t/start.o %t/weakthunk.bc %t/charmain.bc -o %t/marklto.wasm
 # RUN: obj2yaml %t/marklto.wasm | FileCheck %s --check-prefix=LTO
-# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -no-pie %t/plainstart.o %t/foreign.o -o %t/dialect.wasm
+# RUN: %t/bin/wasm32-unknown-linux-muslfirebox-ld -static %t/plainstart.o %t/foreign.o -o %t/dialect.wasm
 # RUN: obj2yaml %t/dialect.wasm | FileCheck %s --check-prefix=FORWARD
 # RUN: not wasm-ld %t/plainstart.o %t/foreign.o -o %t/plain.wasm 2>&1 | FileCheck %s --check-prefix=PLAIN
 # RUN: wasm-ld -r %t/start.o %t/foreign.o -o %t/r.o

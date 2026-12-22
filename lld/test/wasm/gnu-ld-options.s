@@ -1,32 +1,41 @@
-# FIREBOX PATCH (firebox#4AK): GNU ld options Linux build systems pass on
-# shared links that ask for a property every wasm module already has. They
-# are accepted silently, where GNU ld accepts them, and change no byte of the
-# output; the ones that ask for something wasm-ld cannot do (--hash-style,
-# --disable-new-dtags, --no-allow-shlib-undefined) are refused.
+# FIREBOX PATCH (firebox#4AK, #GAZ): GNU ld options Linux build systems pass
+# that ask for a property every wasm module already has, or for the layout of
+# an ELF file. They are accepted silently, where GNU ld accepts them, and
+# change no byte of the output; the ones that ask for something wasm-ld cannot
+# do (an address, a symbol definition, --no-allow-shlib-undefined) are refused.
 
 # RUN: llvm-mc -filetype=obj -triple=wasm32-unknown-unknown -o %t.o %s
+# RUN: rm -f %t.empty.a && llvm-ar rc %t.empty.a
 ## (Both links write %t.so: the output name is in the name section.)
 # RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so && mv %t.so %t.base.so
 # RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so --enable-new-dtags \
 # RUN:   --allow-shlib-undefined -z nodelete -znodelete -z now -z noexecstack 2>&1 | count 0
 # RUN: cmp %t.base.so %t.so
 
-## --hash-style asks for an ELF hash table a wasm module cannot carry, and GNU
-## ld offers it for ELF output only: refused under every spelling and value.
-# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --hash-style=gnu 2>&1 \
-# RUN:   | FileCheck %s --check-prefix=HASH
-# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so -hash-style=both 2>&1 \
-# RUN:   | FileCheck %s --check-prefix=HASHB
-# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --hash-style sysv 2>&1 \
-# RUN:   | FileCheck %s --check-prefix=HASHS
-# HASH: error: --hash-style=gnu is not supported: a wasm module has no ELF symbol hash table
-# HASHB: error: --hash-style=both is not supported
-# HASHS: error: --hash-style=sysv is not supported
+# RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so --hash-style=gnu \
+# RUN:   -hash-style=both --hash-style sysv -rpath-link /x --rpath-link=/x \
+# RUN:   --start-group %t.empty.a --end-group '-(' '-)' --warn-common \
+# RUN:   --icf=all --eh-frame-hdr --push-state --as-needed --pop-state \
+# RUN:   -z relro -z max-page-size=4096 -z separate-code 2>&1 | count 0
+# RUN: cmp %t.base.so %t.so
 
-## DT_RPATH's search order is not what the loader gives a runtime path.
-# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --disable-new-dtags 2>&1 \
+## DT_RPATH's search order is not what the loader gives a runtime path: the
+## path is kept and the link says so.
+# RUN: wasm-ld -shared --experimental-pic %t.o -o %t.so --disable-new-dtags 2>&1 \
 # RUN:   | FileCheck %s --check-prefix=RPATH
-# RPATH: error: unknown argument: --disable-new-dtags
+# RUN: cmp %t.base.so %t.so
+# RPATH: warning: --disable-new-dtags: runtime paths are recorded as DT_RUNPATH
+
+## Options that would change what the program does stay refused.
+# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --defsym=a=foo 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=DEFSYM
+# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so -Ttext=0x1000 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=TTEXT
+# RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --dynamic-list=/dev/null 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=DLIST
+# DEFSYM: error: unknown argument: --defsym=a=foo
+# TTEXT: error: unknown argument: -Ttext=0x1000
+# DLIST: error: --dynamic-list is not supported with -shared
 
 ## wasm-ld has no check of a shared library's undefined symbols to enable.
 # RUN: not wasm-ld -shared --experimental-pic %t.o -o %t.so --no-allow-shlib-undefined 2>&1 \

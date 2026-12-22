@@ -894,11 +894,38 @@ static std::optional<std::string> findFromSearchPaths(StringRef path) {
 
 // This is for -l<basename>. We'll look for lib<basename>.a from
 // search paths.
+// FIREBOX PATCH (firebox#QET): whether the shared library at `path` is of the
+// Firebox legacy family, which a Linux process cannot load: it needs that
+// family's libc (libc.so or libc-g<generation>.so), or is it. As ELF lld skips
+// a library of another machine, a Linux link passes it over and searches on.
+static bool isLegacyFamilyLibrary(StringRef path) {
+  auto isLegacyLibc = [](StringRef name) {
+    return name == "libc.so" ||
+           (name.starts_with("libc-g") && name.ends_with(".so"));
+  };
+  if (isLegacyLibc(path::filename(path)))
+    return true;
+  auto mb = MemoryBuffer::getFile(path);
+  if (!mb || identify_magic((*mb)->getBuffer()) != file_magic::wasm_object)
+    return false;
+  Expected<std::unique_ptr<ObjectFile>> obj =
+      ObjectFile::createWasmObjectFile((*mb)->getMemBufferRef());
+  if (!obj) {
+    consumeError(obj.takeError());
+    return false;
+  }
+  return any_of(cast<WasmObjectFile>(**obj).dylinkInfo().Needed, isLegacyLibc);
+}
+
 static std::optional<std::string> searchLibraryBaseName(StringRef name) {
+  bool isLinux = ctx.arg.fireboxLinux;
   for (StringRef dir : ctx.arg.searchPaths) {
     if (!ctx.arg.isStatic)
-      if (std::optional<std::string> s = findFile(dir, "lib" + name + ".so"))
-        return s;
+      if (std::optional<std::string> s = findFile(dir, "lib" + name + ".so")) {
+        if (!isLinux || !isLegacyFamilyLibrary(*s))
+          return s;
+        log("skipping " + *s + ": a library of the legacy libc family");
+      }
     if (std::optional<std::string> s = findFile(dir, "lib" + name + ".a"))
       return s;
   }
@@ -946,6 +973,7 @@ void LinkerDriver::addLibrary(StringRef name) {
 }
 
 void LinkerDriver::createFiles(opt::InputArgList &args) {
+  std::vector<std::tuple<bool, bool, bool>> states;
   for (auto *arg : args) {
     switch (arg->getOption().getID()) {
     case OPT_library:
@@ -982,6 +1010,17 @@ void LinkerDriver::createFiles(opt::InputArgList &args) {
       break;
     case OPT_no_as_needed:
       asNeeded = false;
+      break;
+    case OPT_push_state: // FIREBOX PATCH (firebox#GAZ)
+      states.emplace_back(asNeeded, ctx.arg.isStatic, inWholeArchive);
+      break;
+    case OPT_pop_state:
+      if (states.empty()) {
+        error("unbalanced --push-state/--pop-state");
+        break;
+      }
+      std::tie(asNeeded, ctx.arg.isStatic, inWholeArchive) = states.back();
+      states.pop_back();
       break;
     }
   }
@@ -1390,11 +1429,12 @@ static void readConfigs(opt::InputArgList &args) {
   bool gnuShared = ctx.arg.gnuDialect && args.hasArg(OPT_shared);
   // FIREBOX PATCH (firebox#25T): an executable the dialect links is a PIE,
   // the family's dynamic executable, as the muslfirebox driver's default
-  // executable is and as GNU ld's default executable is dynamic. -no-pie
-  // and -static/-Bstatic keep wasm-ld's non-PIC link.
+  // executable is and as GNU ld's default executable is dynamic.
+  // -static/-Bstatic keeps wasm-ld's non-PIC link. -no-pie does not
+  // (firebox#KGC): the loader places every program at an address the program
+  // itself fixes (its data alignment), which is all -no-pie asks for.
   bool gnuPie = ctx.arg.gnuDialect && !gnuShared &&
-                !args.hasArg(OPT_relocatable) && !args.hasArg(OPT_Bstatic) &&
-                args.hasFlag(OPT_pie, OPT_no_pie, true);
+                !args.hasArg(OPT_relocatable) && !args.hasArg(OPT_Bstatic);
   if (gnuShared || gnuPie)
     ctx.arg.experimentalPic = true;
   ctx.arg.entry = getEntry(args);
@@ -1469,7 +1509,8 @@ static void readConfigs(opt::InputArgList &args) {
   if (args.hasArg(OPT_firebox_linux))
     if (auto *a = args.getLastArg(OPT_pie, OPT_no_pie, OPT_shared)) {
       ctx.arg.shared = a->getOption().matches(OPT_shared);
-      ctx.arg.pie = a->getOption().matches(OPT_pie);
+      // The driver's -pie before a -no-pie marks a dynamic program.
+      ctx.arg.pie = !ctx.arg.shared && args.hasArg(OPT_pie);
     }
   ctx.arg.shlibSigCheck = !args.hasArg(OPT_no_shlib_sigcheck);
   ctx.arg.stripAll = args.hasArg(OPT_strip_all);
@@ -1509,22 +1550,24 @@ static void readConfigs(opt::InputArgList &args) {
 
   // FIREBOX PATCH (firebox#4AK): GNU ld options with no wasm effect, which
   // are accepted only where GNU ld accepts them.
-  //   --hash-style asks for an ELF symbol hash table (.hash / .gnu.hash) of a
-  //     given format. A wasm module has none to emit, and GNU ld offers the
-  //     option only for ELF output (it is part of its ELF emulations), so it
-  //     is refused, loudly, rather than accepted with nothing produced.
   //   --enable-new-dtags: DT_RUNPATH rather than DT_RPATH. dylink.0 has one
   //     runtime path, which the loader searches after LD_LIBRARY_PATH and for
   //     the importing module only, which is DT_RUNPATH, so this is already so.
-  //     --disable-new-dtags (DT_RPATH's search order) is not offered.
+  //     --disable-new-dtags asks for DT_RPATH, searched before
+  //     LD_LIBRARY_PATH. The path is still recorded, so the link goes on with
+  //     a warning.
   //   --allow-shlib-undefined: wasm-ld never checks the undefined references
   //     of the shared libraries it links against; the loader binds them.
   //     --no-allow-shlib-undefined asks for that check, which wasm-ld does not
   //     have, so it is refused rather than accepted and ignored.
-  if (auto *arg = args.getLastArg(OPT_hash_style))
-    error("--hash-style=" + StringRef(arg->getValue()) +
-          " is not supported: a wasm module has no ELF symbol hash table "
-          "(.hash / .gnu.hash) to emit; the loader binds exports by name");
+  if (args.hasFlag(OPT_disable_new_dtags, OPT_enable_new_dtags, false))
+    warn("--disable-new-dtags: runtime paths are recorded as DT_RUNPATH, which "
+         "the loader searches after LD_LIBRARY_PATH");
+  // FIREBOX PATCH (firebox#GAZ): a program of the family exports every symbol
+  // it defines, so a list of what to export asks for nothing more. For a
+  // shared library the list also binds every other symbol locally.
+  if (args.hasArg(OPT_dynamic_list) && args.hasArg(OPT_shared))
+    error("--dynamic-list is not supported with -shared");
   if (args.hasArg(OPT_no_allow_shlib_undefined))
     error("--no-allow-shlib-undefined is not supported: wasm-ld does not "
           "check the undefined symbols of shared libraries");
@@ -1595,22 +1638,24 @@ static void readConfigs(opt::InputArgList &args) {
     ctx.arg.maxMemory =
         ctx.arg.is64.value_or(false) ? 8589934592ULL : 4294967296ULL;
 
-  // FIREBOX PATCH (firebox#H3V): as the Linux family's system linker, `ld`
-  // searches GNU ld's default directories after every -L, as GNU ld does
-  // from its emulation script's SEARCH_DIR("=...") entries: a bare
-  // `ld -shared ... -lm` (perl's XS links) finds the family's libm. They are
-  // the family's multiarch directories of the width being linked (a wasm64
-  // link needs -mwasm64, so the width is known here), under --sysroot, and
-  // nothing else: /usr/lib itself holds the legacy family's libraries, which
-  // the loader would refuse in a linux process. The driver passes its own
-  // -L, which comes first.
-  if (ctx.arg.gnuDialect) {
+  // FIREBOX PATCH (firebox#H3V, #J2N): as the Linux family's system linker,
+  // `ld` searches GNU ld's default directories after every -L, as GNU ld does
+  // from its emulation script's SEARCH_DIR("=...") entries, unless -nostdlib:
+  // the multiarch directories, then lib64 for a 64-bit link, then lib, each
+  // under --sysroot. A shared library of the legacy family in one of them is
+  // passed over (see searchLibrary). The driver passes its own -L, which comes
+  // first.
+  if (ctx.arg.gnuDialect && !args.hasArg(OPT_nostdlib)) {
     StringRef root = args.getLastArgValue(OPT_sysroot);
-    StringRef multiarch = ctx.arg.is64.value_or(false)
-                              ? "wasm64-linux-muslfirebox"
-                              : "wasm32-linux-muslfirebox";
-    for (StringRef dir : {"/usr/local/lib/", "/lib/", "/usr/lib/"})
-      ctx.arg.searchPaths.push_back(saver().save(root + dir + multiarch));
+    bool is64 = ctx.arg.is64.value_or(false);
+    SmallVector<StringRef, 3> leaves = {is64 ? "lib/wasm64-linux-muslfirebox"
+                                             : "lib/wasm32-linux-muslfirebox"};
+    if (is64)
+      leaves.push_back("lib64");
+    leaves.push_back("lib");
+    for (StringRef leaf : leaves)
+      for (StringRef dir : {"/usr/local/", "/", "/usr/"})
+        ctx.arg.searchPaths.push_back(saver().save(root + dir + leaf));
   }
 
   // --threads= takes a positive integer and provides the default value for
@@ -2444,10 +2489,19 @@ static bool isKnownZFlag(StringRef s) {
   //                imports when it instantiates a module; there is no lazy
   //                binding.
   //   noexecstack  a non-executable stack: wasm never executes memory.
+  //   relro        a GOT no store can reach: it is made of wasm globals, not
+  //                memory. (norelro gives that up; nothing depends on it.)
+  //   text, combreloc, separate-code, their opposites, and the page sizes:
+  //                the layout of an ELF file (firebox#GAZ).
   // A keyword that would ask for something wasm cannot provide (lazy,
-  // execstack, relro's read-only relocated data) stays unknown and warns.
-  return s == "defs" || s == "undefs" || s == "nodelete" || s == "now" ||
-         s == "noexecstack";
+  // execstack) stays unknown and warns.
+  if (s.starts_with("max-page-size=") || s.starts_with("common-page-size="))
+    return true;
+  return llvm::is_contained({"defs", "undefs", "nodelete", "now",
+                             "noexecstack", "relro", "norelro", "text",
+                             "notext", "combreloc", "nocombreloc",
+                             "separate-code", "noseparate-code"},
+                            s);
 }
 
 // Report a warning for an unknown -z option.
@@ -2578,6 +2632,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   // Interpret these flags early because error()/warn() depend on them.
   auto &errHandler = errorHandler();
   errHandler.errorLimit = args::getInteger(args, OPT_error_limit, 20);
+  // FIREBOX PATCH (firebox#GAZ)
+  errHandler.suppressWarnings = args.hasArg(OPT_no_warnings);
   errHandler.fatalWarnings =
       args.hasFlag(OPT_fatal_warnings, OPT_no_fatal_warnings, false);
   checkZOptions(args);

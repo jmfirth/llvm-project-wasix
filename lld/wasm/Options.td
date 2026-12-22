@@ -182,8 +182,9 @@ def z: JoinedOrSeparate<["-"], "z">, MetaVarName<"<option>">,
 // pass on shared links, spelled as ELF lld spells them. Each one either has a
 // wasm meaning, implemented in Driver.cpp, or is accepted because the property
 // it asks for is already what every wasm module has; the reason is at each
-// use. An ELF option that would ask for something wasm cannot do stays
-// unknown, so wasm-ld refuses it loudly.
+// use. An ELF option that would change the program (a linker script, an
+// address, --defsym, -init) and that wasm-ld cannot carry out stays unknown,
+// so it is refused loudly.
 defm allow_shlib_undefined: B<"allow-shlib-undefined",
     "Allow unresolved references in shared libraries (wasm-ld never checks "
     "them; the loader binds them)",
@@ -211,8 +212,78 @@ def enable_new_dtags: F<"enable-new-dtags">,
 defm exclude_libs: Eq<"exclude-libs",
     "Exclude static libraries from automatic export">;
 
-defm hash_style: Eq<"hash-style",
-    "Refused: wasm has no ELF symbol hash table (GNU ld offers it for ELF only)">;
+def disable_new_dtags: F<"disable-new-dtags">,
+  HelpText<"Record runtime paths with DT_RPATH semantics (not supported: "
+           "recorded as DT_RUNPATH, with a warning)">;
+
+def push_state: F<"push-state">,
+  HelpText<"Save the current state of --as-needed, -static and --whole-archive">;
+def pop_state: F<"pop-state">,
+  HelpText<"Restore the states saved by --push-state">;
+
+def nostdlib: F<"nostdlib">,
+  HelpText<"Only search directories specified on the command line">;
+def no_warnings: F<"no-warnings">,
+  HelpText<"Suppress warnings and cancel --fatal-warnings">;
+
+defm dynamic_list: Eq<"dynamic-list",
+    "Export the listed symbols of a program (a Firebox Linux program exports "
+    "every symbol it defines; not supported with -shared)">;
+
+// GNU ld's other names for options above.
+def: Flag<["-"], "Bshareable">, Alias<shared>, HelpText<"Alias for --shared">;
+def: F<"pic-executable">, Alias<pie>, HelpText<"Alias for --pie">;
+def: JoinedOrSeparate<["-"], "R">, Alias<rpath>, HelpText<"Alias for --rpath">;
+def: Separate<["--", "-"], "output">, Alias<o>, HelpText<"Alias for -o">;
+def: Joined<["--", "-"], "output=">, Alias<o>, HelpText<"Alias for -o">;
+def: Flag<["-"], "q">, Alias<emit_relocs>, HelpText<"Alias for --emit-relocs">;
+def: Flag<["-"], "w">, Alias<no_warnings>, HelpText<"Alias for --no-warnings">;
+
+// FIREBOX PATCH (firebox#GAZ, #F67): options Linux links pass that ask
+// nothing of a wasm module, so they are accepted and ignored, most of them as
+// ELF lld ignores them. Either the linker already does it whatever the order
+// (archive groups), or it finds what the option would help it find without
+// help (-rpath-link: the loader, not the link, resolves a library's own
+// libraries), or the option is about the layout, relocations, tables,
+// compression or diagnostics of an ELF file.
+class Ignored<string name>: F<name>, HelpText<"Ignored for compatibility with GNU ld">;
+multiclass IgnoredEq<string name> {
+  def NAME: Separate<["--", "-"], name>, HelpText<"Ignored for compatibility with GNU ld">;
+  def NAME # _eq: Joined<["--", "-"], name # "=">, Alias<!cast<Separate>(NAME)>;
+}
+def start_group: Ignored<"start-group">;
+def end_group: Ignored<"end-group">;
+def: Flag<["-"], "(">, Alias<start_group>;
+def: Flag<["-"], ")">, Alias<end_group>;
+foreach name = ["rpath-link", "hash-style", "dynamic-linker",
+                "compress-debug-sections", "symbol-ordering-file",
+                "sort-section", "orphan-handling", "pack-dyn-relocs",
+                "export-dynamic-symbol", "export-dynamic-symbol-list",
+                "plugin", "warn-backrefs-exclude", "keep-unique"] in {
+  defm ignored_eq_ # !subst("-", "_", name): IgnoredEq<name>;
+}
+foreach name = ["no-dynamic-linker", "eh-frame-hdr", "no-eh-frame-hdr",
+                "relax", "no-relax", "icf=all", "icf=safe", "icf=none",
+                "gdb-index", "no-gdb-index", "rosegment", "no-rosegment",
+                "sort-common", "stats", "warn-once", "warn-common",
+                "no-warn-common", "warn-execstack", "warn-shared-textrel",
+                "warn-backrefs", "no-warn-backrefs", "warn-symbol-ordering",
+                "no-warn-symbol-ordering", "no-warn-mismatch",
+                "warn-ifunc-textrel", "no-warn-ifunc-textrel",
+                "check-sections", "no-check-sections", "discard-all",
+                "discard-locals", "discard-none", "no-keep-memory",
+                "no-add-needed", "no-copy-dt-needed-entries",
+                "no-ctors-in-init-array", "fortran-common",
+                "no-fortran-common", "gnu-unique", "no-gnu-unique",
+                "mmap-output-file", "no-mmap-output-file",
+                "secure-plt", "long-plt"] in
+  def ignored_ # !subst("=", "_", !subst("-", "_", name)): Ignored<name>;
+foreach name = ["g", "d", "x", "X"] in
+  def ignored_dash_ # name: Flag<["-"], name>, HelpText<"Ignored for compatibility with GNU ld">;
+def ignored_plugin_opt: Joined<["--", "-"], "plugin-opt=">,
+  HelpText<"Ignored for compatibility with GNU ld">;
+def ignored_G: JoinedOrSeparate<["-"], "G">,
+  HelpText<"Ignored for compatibility with GNU ld">;
 
 def no_undefined: F<"no-undefined">,
   HelpText<"Report unresolved symbols even if the linker is creating a shared "
@@ -275,6 +346,7 @@ def shared_memory: FF<"shared-memory">,
   HelpText<"Use shared linear memory">;
 
 defm soname: Eq<"soname", "Set the module name in the generated name section, and write the firebox.soname section that modules linking against this one record as NEEDED">;
+def: JoinedOrSeparate<["-"], "h">, Alias<soname>, HelpText<"Alias for --soname">;
 
 def import_table: FF<"import-table">,
   HelpText<"Import function table from the environment">;

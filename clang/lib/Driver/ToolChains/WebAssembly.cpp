@@ -13,6 +13,7 @@
 #include "clang/Driver/Compilation.h"
 #include "clang/Driver/Driver.h"
 #include "clang/Options/Options.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Config/llvm-config.h" // for LLVM_VERSION_STRING
 #include "llvm/Option/ArgList.h"
 #include "llvm/Support/FileSystem.h"
@@ -114,8 +115,7 @@ static std::string fireboxLinuxStaticLibDir(StringRef SysRoot,
 // it does: a main, PIE or -static, and every -shared module, since a
 // dlopen'd extension may call fork() (python's _posixsubprocess). So after
 // the link the driver runs the same pass the legacy family's cc wrapper runs
-// (#PNT), Binaryen's Asyncify from `fbx-transform`, and optimizes once after
-// it, as Binaryen's documentation prescribes. The transform is part of the
+// (#PNT), Binaryen's Asyncify from `fbx-transform`. The transform is part of the
 // link: when the tool is missing the link fails (the program could not fork,
 // and nothing would say so), and when it fails the driver's output is not a
 // program. A -r link makes no module, so it is not transformed.
@@ -670,9 +670,19 @@ void wasm::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     // inlined what it chose to, so a second inliner would make noinline
     // functions vanish, as no Linux cc does (#PNT).
     TArgs.push_back("--no-inline=*");
-    // -O2 after --asyncify: unoptimized, the output is 2.2-4.2 times the
-    // plain link's size and slower on every call (MEASURED, #PNT).
-    TArgs.push_back("-O2");
+    // The level tells the tool what the user asked for: -Os or -Oz is a small
+    // file, and anything else goes as -O2. What it cleans up for each is the
+    // tool's choice; the engine removes the code Asyncify adds when it compiles
+    // the module (#Y8G). An fbx-transform that does not know -Os and -Oz here
+    // optimizes the whole module with them, as a wasm-opt would.
+    StringRef Level = "-O2";
+    if (const Arg *A = Args.getLastArg(options::OPT_O_Group))
+      if (A->getOption().matches(options::OPT_O))
+        Level = llvm::StringSwitch<StringRef>(A->getValue())
+                    .Case("s", "-Os")
+                    .Case("z", "-Oz")
+                    .Default(Level);
+    TArgs.push_back(Args.MakeArgString(Level));
     if (ToolChain.getTriple().isArch64Bit())
       TArgs.push_back("--enable-memory64");
     // Keep the name section and DWARF the link produced, as wasm-opt -g

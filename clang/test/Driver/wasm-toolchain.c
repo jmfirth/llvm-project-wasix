@@ -690,7 +690,7 @@
 // LEGACY_CXX_INC: "-internal-isystem" "[[SYSROOT]]/include/c++/v1"
 
 // Every module is linked with the fork transform (firebox#TZZ): after the link,
-// fbx-transform runs Asyncify and optimizes once, so the driver's own wasm-opt
+// fbx-transform runs Asyncify, and the driver's own wasm-opt
 // does not run. A -static main also exports the globals the runtime reads to
 // capture its stack; a PIE's and a DSO's are the loader's.
 // RUN: mkdir -p %t/bin && touch %t/bin/fbx-transform && chmod +x %t/bin/fbx-transform
@@ -711,6 +711,19 @@
 // RUN: %clang -### --target=wasm64-unknown-linux-muslfirebox --sysroot=%t -B%t/bin %s 2>&1 \
 // RUN:   | FileCheck -check-prefix=FBX_FORK_64 %s
 // FBX_FORK_64: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "--enable-memory64" "-g" "-o" "a.out"
+// The transform hears of -Os and -Oz, the last level given counts, and every
+// other one goes as -O2 (firebox#Y8G).
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -O2 -Os %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_OS %s
+// FBX_FORK_OS: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-Os" "-g" "-o" "a.out"
+// RUN: %clang -### --target=wasm64-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -Oz -s %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_OZ %s
+// FBX_FORK_OZ: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-Oz" "--enable-memory64" "--strip-target-features" "-o" "a.out"
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -Oz -O0 %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_LEVEL %s
+// RUN: %clang -### --target=wasm32-unknown-linux-muslfirebox --sysroot=%t -B%t/bin -O3 %s 2>&1 \
+// RUN:   | FileCheck -check-prefix=FBX_FORK_LEVEL %s
+// FBX_FORK_LEVEL: fbx-transform" "a.out" "--asyncify" "--no-inline=*" "-O2" "-g" "-o" "a.out"
 // An output that is not a regular file (`-o -`, /dev/stdout, /dev/fd/N, a
 // FIFO, a device) is linked to a temporary file, which the transform reads
 // and writes out: linked to the output, the transform would read back the
